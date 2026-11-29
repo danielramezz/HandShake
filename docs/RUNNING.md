@@ -52,7 +52,7 @@ In Safari: **Share → Add to Home Screen**. Handshake gets its own icon and ope
 3. To make a chat secret: tap the **lock** in the chat header. Both people type the same chat password and check that the verification codes match.
 
 ## 5-minute demo script (practise it!)
-1. *(before the TA arrives)* Server running, `/dashboard` open on the laptop, the certificate installed on every iPhone, all 4 phones signed in. Every phone shows a green dot with **Connected** under "Chats".
+1. *(before the TA arrives)* Server running, `/dashboard` open on the laptop, the certificate installed on every iPhone, all 4 phones signed in. Every phone shows a lit ring next to "Chats" (connected) and no bar under it.
 2. **All clients connected:** the dashboard shows 4 users and 4 sockets, each with its own client IP:port.
 3. **Real-time, both directions:** A→B and B→A. Watch the ticks: ✓ stored on server → dim ✓✓ delivered to B's phone → bright ✓✓ when B opens the chat (read). While B types, A sees *typing…*. Tap a bubble → **Info** shows written → sent → delivered → read; open **Technical details** for the ACK time, protocol and bytes on the wire.
 4. **Distinct chat logs:** A chats with B and with C separately.
@@ -61,12 +61,12 @@ In Safari: **Share → Add to Home Screen**. Handshake gets its own icon and ope
 7. **No loss / no duplicates:** with Wi-Fi off, B types a message (clock icon, "1 queued"), then reconnects. It is sent exactly once. *Duplicates rejected* on the dashboard counts retransmissions.
 8. **Two protocols:** on B open **Settings → Advanced → Connection mode → Compatibility** (HTTP + SSE). A (Fast = HSP over WebSocket) and B still chat, and the dashboard shows the protocol per socket.
 9. **E2EE:** turn on encryption between A and B and send a message. Show that the stored body is ciphertext: `GET /api/messages` in a browser on the laptop, signed in as A or B.
-10. **Metrics:** dashboard tiles, messages/s chart, throughput chart.
+10. **Metrics:** dashboard picture (a packet moves for every message, a small one for each ACK), live sparklines, messages/s chart, throughput chart.
 
 ## Troubleshooting
 | Problem | Fix |
 |---|---|
-| Phones can't open the page | Windows Firewall: on the first run, allow Python on **Private** networks. Make sure the Wi-Fi network profile is *Private*, not *Public*. |
+| Phones can't open the page | Windows Firewall: on the first run, allow Python on **both** Private and Public networks (the rule must match the type of the Wi-Fi you are on). Antivirus firewalls (e.g. Avira) must allow python.exe too. On the phone, turn off VPN. |
 | Still can't connect | Many university and café networks use **client isolation** (devices can't reach each other). Use your own router, or turn on a **phone hotspot** and connect the laptop and all phones to it. |
 | Wrong IP printed | The laptop has several adapters (VPN, virtual). Disconnect the VPN, or open the dashboard and use the IP of the Wi-Fi adapter (`ipconfig`). |
 | iPhone shows "switched to Compatibility mode" or a certificate warning | The CA is not installed or not trusted yet: redo **iPhone setup**, especially step 5 (Certificate Trust Settings). |

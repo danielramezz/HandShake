@@ -6,6 +6,7 @@ talking. So this protocol uses two HTTP mechanisms:
 
   * Sending   -> POST /api/messages      (one HTTP request per message,
                                           JSON body; the 200 response IS the ACK)
+  * Deleting  -> DELETE /api/messages/N  (the HTTP method DELETE: "delete for everyone")
   * Receiving -> GET  /api/stream        (one long HTTP response that never
                                           ends; the server writes events into it)
 
@@ -97,6 +98,17 @@ async def get_messages(request: Request, after: int = 0):
     return {"messages": database.messages_after(user["id"], after)}
 
 
+@router.delete("/api/messages/{message_id}")
+async def delete_message(message_id: int, request: Request):
+    """Protocol 2 version of the HSP DELETE command: delete my message for everyone."""
+    user = require_user(request)
+    try:
+        event = messaging.delete_message(user, message_id)
+    except messaging.MessageError as exc:
+        raise HTTPException(exc.code, exc.reason)
+    return {"ok": True, "id": event["id"], "client_msg_id": event["client_msg_id"], "deleted_at": event["deleted_at"]}
+
+
 @router.post("/api/receipts")
 async def post_receipt(payload: ReceiptBody, request: Request):
     """Protocol 2 version of the HSP RECEIPT command."""
@@ -172,6 +184,9 @@ async def stream(request: Request, after: int = 0):
             for m in backlog:
                 yield out(sse_event("message", m, m["id"]))
             conn.messages_out += len(backlog)
+            # Messages the phone already has (id <= after) may have been deleted since.
+            for event in database.deleted_up_to(user["id"], after):
+                yield out(sse_event("deleted", {k: v for k, v in event.items() if k != "type"}))
             synced_up_to = backlog[-1]["id"] if backlog else 0
             yield out(sse_event("synced", {"count": len(backlog), "last_id": synced_up_to or after}))
 
@@ -196,7 +211,7 @@ async def stream(request: Request, after: int = 0):
                         continue
                     conn.messages_out += 1
                     yield out(sse_event("message", m, m["id"]))
-                elif event["type"] in ("presence", "receipt", "typing"):
+                elif event["type"] in ("presence", "receipt", "typing", "deleted"):
                     data = {k: v for k, v in event.items() if k != "type"}
                     yield out(sse_event(event["type"], data))
                 # ack / pong / error events are WebSocket-only; HTTP answers them directly.

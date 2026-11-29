@@ -31,7 +31,7 @@ export function icon(name, cls = "icon") {
   return svg;
 }
 
-/** A stable colour per username (same person = same colour everywhere). */
+/** A stable number per username (same person = same avatar everywhere). */
 export function avatarHue(username) {
   let hash = 0;
   for (const ch of username) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
@@ -44,11 +44,24 @@ export function initials(name) {
   return ((parts[0]?.[0] || "") + (parts[1]?.[0] || "")).toUpperCase() || "?";
 }
 
+/**
+ * Avatars are grey "contact" tokens. The profile value avatar_hue (stored on the
+ * server) only tints the grey very slightly (style.css uses it as --h), so people
+ * still differ without a rainbow. The ring-N class names the chosen style.
+ */
+export const AVATAR_STYLES = [0, 30, 140, 190, 220, 260, 300, 330];
+
+function ringPattern(user) {
+  const value = Number.isInteger(user.avatar_hue) ? user.avatar_hue : avatarHue(user.username);
+  const chosen = AVATAR_STYLES.indexOf(value);
+  return chosen >= 0 ? chosen : Math.floor(value / 45) % 8;
+}
+
 export function avatar(user, size = "") {
-  const hue = Number.isInteger(user.avatar_hue) ? user.avatar_hue : avatarHue(user.username);
+  const hue = Number.isInteger(user.avatar_hue) ? user.avatar_hue : avatarHue(user.username || "");
   return el("div", {
-    class: `avatar ${size}`,
-    style: `--hue:${hue}`,
+    class: `avatar ${size} ring-${ringPattern(user)}`,
+    style: `--h: ${hue}`,
     text: initials(user.display_name || user.username),
   });
 }

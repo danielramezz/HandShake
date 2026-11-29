@@ -6,11 +6,15 @@
  *
  *   start() / stop() / kick()          open, close, reconnect now
  *   send(pending) -> true|false         false = not connected, keep in outbox
+ *   cancel(clientMsgId)                 drop a message still waiting in the transport
+ *   deleteForEveryone(m) -> true|false  ask the server to delete my sent message m
  *   sendReceipt(to, type, upTo)         "I received/read your messages up to id N"
  *   sendTyping(to)                      temporary "I am typing" signal
  *   ping() -> Promise<rtt ms>
- *   handlers: onStatus, onMessage, onAck, onReject, onPresence, onReceipt,
- *             onTyping, onSynced, onRtt, onBlocked
+ *   handlers: onStatus, onMessage, onAck, onReject, onDeleted, onPresence, onReceipt,
+ *             onTyping, onSynced, onRtt, onBlocked, onConnectFailed,
+ *             onSending (a message is handed to the network now), onLoginExpired,
+ *             onRaw (optional: a copy of each message frame, for the packet inspector)
  */
 
 import { encode, decode } from "./hsp.js";
@@ -30,6 +34,7 @@ function messageFromFrame({ headers, body }) {
     via: headers.via,
     sentAt: headers["sent-at"] ? Number(headers["sent-at"]) : null,
     serverTs: Number(headers["server-ts"]),
+    deleted: headers.deleted === "yes",
   };
 }
 
@@ -55,14 +60,22 @@ export class WsTransport {
 
   connect() {
     clearTimeout(this.reconnectTimer);
+    // Never keep two sockets: close any previous one (its onclose is then ignored),
+    // otherwise a socket that was still connecting would stay open as a zombie.
+    if (this.ws) {
+      const old = this.ws;
+      this.ws = null;
+      try { old.close(); } catch { /* already closed */ }
+    }
     this.h.onStatus(this.retries ? "reconnecting" : "connecting");
     const scheme = location.protocol === "https:" ? "wss" : "ws";
     const ws = new WebSocket(`${scheme}://${location.host}/ws`);
     this.ws = ws;
+    let opened = false;
 
     // Rule: the first frame is HELLO, telling the server what we already have.
     ws.onopen = () => {
-      this.everOpened = true;
+      this.everOpened = opened = true;
       ws.send(encode("HELLO", { "last-id": this.getLastId() }));
     };
     ws.onmessage = (event) => this.onFrame(event.data);
@@ -73,6 +86,7 @@ export class WsTransport {
       // Never managed to open even once, 3 times in a row: the device may be
       // blocking WebSockets (e.g. an iPhone that does not trust the certificate).
       if (!this.everOpened && ++this.failedOpens === 3 && this.h.onBlocked) this.h.onBlocked();
+      if (!opened && !this.stopped) this.h.onConnectFailed();
       if (!this.stopped) {
         this.h.onStatus("reconnecting");
         // Exponential back-off: 0.5 s, 1 s, 2 s, 4 s, then every 8 s.
@@ -95,6 +109,7 @@ export class WsTransport {
       case "WELCOME":
         break;
       case "MSG":
+        this.h.onRaw?.({ from: headers.from, clientMsgId: headers["msg-id"], dir: "in", proto: "ws", kind: command, text });
         this.h.onMessage(messageFromFrame(frame));
         break;
       case "SYNCED":
@@ -106,6 +121,7 @@ export class WsTransport {
         this.heartbeat = setInterval(() => this.heartbeatTick(), HEARTBEAT_MS);
         break;
       case "ACK":
+        this.h.onRaw?.({ clientMsgId: headers["msg-id"], dir: "in", proto: "ws", kind: command, text });
         this.h.onAck({
           clientMsgId: headers["msg-id"],
           id: Number(headers.id),
@@ -115,10 +131,15 @@ export class WsTransport {
         break;
       case "ERROR":
         if (headers["msg-id"]) {
+          this.h.onRaw?.({ clientMsgId: headers["msg-id"], dir: "in", proto: "ws", kind: command, text });
           this.h.onReject({ clientMsgId: headers["msg-id"], code: Number(headers.code), reason: headers.reason });
         } else {
           console.warn("HSP error:", headers.code, headers.reason);
         }
+        break;
+      case "DELETED":
+        this.h.onRaw?.({ from: headers.from, clientMsgId: headers["msg-id"], dir: "in", proto: "ws", kind: command, text });
+        this.h.onDeleted({ id: Number(headers.id), clientMsgId: headers["msg-id"], from: headers.from, to: headers.to });
         break;
       case "PRESENCE":
         this.h.onPresence({
@@ -145,12 +166,26 @@ export class WsTransport {
 
   send(p) {
     if (!this.ready) return false;
-    this.ws.send(encode("SEND", {
+    const text = encode("SEND", {
       "msg-id": p.clientMsgId,
       to: p.to,
       enc: p.encrypted ? "aes-gcm" : "none",
       "sent-at": p.sentAt,
-    }, p.body));
+    }, p.body);
+    this.ws.send(text);
+    this.h.onRaw?.({ clientMsgId: p.clientMsgId, dir: "out", proto: "ws", kind: "SEND", text });
+    this.h.onSending(p.clientMsgId);
+    return true;
+  }
+
+  cancel() { /* nothing waits here: send() writes to the socket at once */ }
+
+  /** "Delete for everyone". The answer is a DELETED frame (to both people's phones). */
+  deleteForEveryone(m) {
+    if (!this.ready) return false;
+    const text = encode("DELETE", { id: m.id });
+    this.ws.send(text);
+    this.h.onRaw?.({ clientMsgId: m.clientMsgId, dir: "out", proto: "ws", kind: "DELETE", text });
     return true;
   }
 
@@ -191,7 +226,13 @@ export class WsTransport {
     try {
       await this.ping();
     } catch {
-      if (this.ws) this.ws.close(); // triggers onclose -> reconnect
+      // No PONG: the link is dead. Don't wait for onclose (on a dead Wi-Fi link the
+      // browser's close handshake can hang for a long time); reconnect right away.
+      if (this.stopped || !this.ws) return;
+      this.ready = false;
+      clearInterval(this.heartbeat);
+      this.h.onStatus("reconnecting");
+      this.connect(); // closes the dead socket first
     }
   }
 

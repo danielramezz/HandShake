@@ -1,0 +1,148 @@
+/* =====================================================================
+   Handshake design tokens: black, white and one photo-red wallpaper.
+   One file, shared by the landing page, the chat and the dashboard.
+
+   Colour rules
+     --accent   the main button and "live" things: WHITE on black (BLACK on white).
+                No brand colour: the content (wallpapers, names) brings the colour.
+     --danger   only for messages that were not sent (must be obvious on a phone)
+     --badge    only for unread counts
+     --online   only for "this person is online" dots
+     --http     Protocol 2 on the dashboard (always a dashed line)
+   Contrast (WCAG, calculated): see the table at the end of this file.
+   ===================================================================== */
+
+@font-face { font-family: "Chivo"; font-weight: 100 900; font-display: swap; src: url("../vendor/fonts/chivo.woff2") format("woff2"); }
+@font-face { font-family: "Chivo Mono"; font-weight: 100 900; font-display: swap; src: url("../vendor/fonts/chivo-mono.woff2") format("woff2"); }
+@font-face { font-family: "Chakra Petch"; font-weight: 600; font-display: swap; src: url("../vendor/fonts/chakra-petch-600.woff2") format("woff2"); }
+
+:root {
+  /* ---- type ---------------------------------------------------------- */
+  --font-ui: "Chivo", system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+  --font-num: "Chivo", system-ui, sans-serif;                    /* numbers: same family, tabular */
+  --font-mono: "Chivo Mono", ui-monospace, Consolas, monospace;  /* protocol things only */
+  --t-xs: 12px;   --t-sm: 14px;   --t-md: 16px;   --t-lg: 20px;
+  --t-xl: 28px;   --t-2xl: 44px;  --t-num: clamp(88px, 11vw, 168px);
+  --t-display: clamp(140px, 24vw, 400px);                       /* the cropped "HANDSHAKE" */
+  --track-display: -0.055em;  --track-tight: -0.045em;  --track-caps: 0.12em;
+
+  /* ---- spacing (4 px steps) + shape ---------------------------------- */
+  --s-1: 4px; --s-2: 8px; --s-3: 12px; --s-4: 16px; --s-5: 24px; --s-6: 32px; --s-7: 48px; --s-8: 64px;
+  --r-xs: 6px; --r-sm: 10px; --r-md: 18px; --r-lg: 28px; --r-phone: 46px; --r-pill: 999px;
+  --hair: 1px;
+
+  /* ---- motion (transform + opacity only) ----------------------------- */
+  --ease-out: cubic-bezier(.16, 1, .3, 1);        /* arrive and settle */
+  --ease-in-out: cubic-bezier(.65, 0, .35, 1);    /* turn, zoom */
+  --ease-spring: cubic-bezier(.34, 1.4, .64, 1);  /* small presses only */
+  --d-fast: 160ms; --d-base: 260ms; --d-slow: 480ms; --d-entry: 900ms;
+
+  /* ---- colours that do not change with the theme --------------------- */
+  --badge: #d92d20;           /* unread counts (white text on it: 4.8:1) */
+  --online: #30d158;          /* presence dots */
+  --http: #4fb6c9;            /* petrol, dashboard only */
+  --grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 .6 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+
+  /* ---- DARK (default) ------------------------------------------------ */
+  --bg: #0a0a0a;
+  --bg-1: #161616;            /* sheets, raised surfaces */
+  --bg-2: #232323;
+  --text: #f5f5f5;
+  --muted: #8e8e93;
+  --hairline: rgba(255, 255, 255, .1);
+  --glass-1: rgba(255, 255, 255, .06);    /* very light fills */
+  --glass-2: rgba(255, 255, 255, .12);
+  --accent: #ffffff;
+  --on-accent: #0a0a0a;
+  --danger: #ff453a;
+  --mine: #ffffff;            /* my bubbles: white with black text, like the reference */
+  --on-mine: #0a0a0a;
+  --mine-meta: #6c6c70;
+  --theirs: rgba(255, 255, 255, .14);
+  --sheet: linear-gradient(180deg, rgba(12, 12, 12, .72) 0%, rgba(10, 10, 10, .94) 160px, #0a0a0a 100%);
+  --chat-wp: var(--wp-ember);              /* the picture behind a chat */
+  --backdrop: radial-gradient(110% 85% at 62% 38%, #3a0e09 0%, #170605 34%, #050505 72%);
+  --vignette: radial-gradient(130% 100% at 50% 45%, transparent 55%, rgba(0, 0, 0, .6) 100%);
+  color-scheme: dark;
+}
+
+/* LIGHT: chosen in Settings, or the phone's system setting. The landing page sets
+   data-surface="studio" and stays dark. Wallpapers stay the same pictures. */
+:root[data-theme="light"] {
+  --bg: #ffffff; --bg-1: #f2f2f7; --bg-2: #e5e5ea;
+  --text: #0a0a0a; --muted: #6c6c70; --hairline: rgba(0, 0, 0, .1);
+  --glass-1: rgba(0, 0, 0, .04); --glass-2: rgba(0, 0, 0, .08);
+  --accent: #0a0a0a; --on-accent: #ffffff; --danger: #d70015;
+  --mine: #0a0a0a; --on-mine: #ffffff; --mine-meta: #aeaeb2; --theirs: #ececf0;
+  --sheet: linear-gradient(180deg, rgba(255, 255, 255, .86) 0%, rgba(255, 255, 255, .97) 160px, #ffffff 100%);
+  --backdrop: radial-gradient(120% 90% at 62% 38%, #ffffff 0%, #ececf0 60%, #d1d1d6 100%);
+  --vignette: none;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]):not([data-surface="studio"]) {
+  --bg: #ffffff; --bg-1: #f2f2f7; --bg-2: #e5e5ea;
+  --text: #0a0a0a; --muted: #6c6c70; --hairline: rgba(0, 0, 0, .1);
+  --glass-1: rgba(0, 0, 0, .04); --glass-2: rgba(0, 0, 0, .08);
+  --accent: #0a0a0a; --on-accent: #ffffff; --danger: #d70015;
+  --mine: #0a0a0a; --on-mine: #ffffff; --mine-meta: #aeaeb2; --theirs: #ececf0;
+  --sheet: linear-gradient(180deg, rgba(255, 255, 255, .86) 0%, rgba(255, 255, 255, .97) 160px, #ffffff 100%);
+  --backdrop: radial-gradient(120% 90% at 62% 38%, #ffffff 0%, #ececf0 60%, #d1d1d6 100%);
+  --vignette: none;
+  color-scheme: light;
+}
+}
+
+/* Wallpapers: behind a chat, on its profile, on the landing page's home screen.
+   Original: gradients only (plus the shared grain). All are dark enough for
+   white text on top (checked against their lightest spot, through the hero shade). */
+:root {
+  --wp-ember:   /* photo red */
+    radial-gradient(50% 34% at 74% 15%, #e8371c 0%, rgba(232, 55, 28, 0) 70%),
+    radial-gradient(60% 50% at 14% 40%, #a3160a 0%, rgba(163, 22, 10, 0) 72%),
+    radial-gradient(38% 22% at 52% 30%, rgba(255, 110, 80, .28) 0%, rgba(0, 0, 0, 0) 70%),
+    radial-gradient(110% 70% at 50% 108%, #000 30%, rgba(0, 0, 0, 0) 75%),
+    linear-gradient(180deg, #a01b0c 0%, #4c0805 58%, #0c0101 100%);
+  --wp-carbon:  /* black and white, like a photo print */
+    radial-gradient(60% 45% at 68% 22%, #8a8a8a 0%, rgba(138, 138, 138, 0) 70%),
+    radial-gradient(70% 60% at 20% 45%, #444 0%, rgba(68, 68, 68, 0) 75%),
+    linear-gradient(180deg, #555 0%, #202020 55%, #0a0a0a 100%);
+  --wp-signal:  /* deep lagoon */
+    radial-gradient(55% 40% at 30% 20%, #2a8a96 0%, rgba(42, 138, 150, 0) 70%),
+    radial-gradient(60% 50% at 85% 45%, #0f4f63 0%, rgba(15, 79, 99, 0) 72%),
+    linear-gradient(180deg, #0d3a44 0%, #06191d 60%, #020809 100%);
+  --wp-circuit: /* night violet */
+    radial-gradient(55% 40% at 72% 18%, #5b3fd0 0%, rgba(91, 63, 208, 0) 70%),
+    radial-gradient(60% 50% at 15% 45%, #2b1a6e 0%, rgba(43, 26, 110, 0) 72%),
+    linear-gradient(180deg, #24164f 0%, #0d0820 60%, #040309 100%);
+  --wp-night:   /* OLED black with a faint light */
+    radial-gradient(60% 40% at 50% 10%, #1c1c1c 0%, rgba(28, 28, 28, 0) 70%), #000;
+  --wp-dune:    /* warm sand at dusk */
+    radial-gradient(55% 40% at 70% 18%, #c79a63 0%, rgba(199, 154, 99, 0) 70%),
+    radial-gradient(60% 50% at 18% 42%, #7a5530 0%, rgba(122, 85, 48, 0) 72%),
+    linear-gradient(180deg, #6e4d2b 0%, #2e1f10 60%, #0e0905 100%);
+}
+
+/*  Contrast, calculated with the WCAG formula (text pairs >= 4.5:1, icons >= 3:1)
+      dark   text on bg 18.1:1   muted on bg 6.0:1   muted on sheet (#161616) 5.4:1
+             black on my white bubble 19.8:1, meta on it 5.2:1
+             white on their bubble (14% white over the sheet) 13.6:1
+             danger text on bg 6.2:1   white on badge 4.8:1
+      light  text 19.8:1   muted 5.1:1   danger 5.6:1   white on my black bubble 19.8:1
+             meta on my black bubble 8.6:1
+      wallpaper hero: white text over the lightest wallpaper spot, through the
+             hero shade (rgba(0,0,0,.28)), worst case (ember highlight) 4.6:1
+*/
+
+/* Older names, still used by landing.css, inspector.css and dashboard.css. */
+:root, :root[data-theme="light"] {
+  --orange: var(--accent); --orange-text: var(--accent); --on-orange: var(--on-accent);
+  --gold: #c7c7cc; --gold-text: var(--muted); --gold-rule: var(--hairline);
+  --glow: #2a2a2a; --scrim: rgba(10, 10, 10, .86);
+  --font: var(--font-ui); --mono: var(--font-mono); --radius: var(--r-sm);
+  --bg-raised: var(--bg-1); --border: var(--hairline); --rule: var(--hairline);
+  --surface: var(--glass-1); --surface-2: var(--glass-2);
+  --signal: var(--accent); --on-signal: var(--on-accent); --signal-line: var(--accent);
+  --hsp: var(--accent); --settle: var(--ease-out); --travel: var(--d-base);
+  --safe-top: env(safe-area-inset-top, 0px); --safe-bottom: env(safe-area-inset-bottom, 0px);
+}

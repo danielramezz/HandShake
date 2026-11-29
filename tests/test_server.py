@@ -170,3 +170,65 @@ def test_profile_update_is_broadcast(phones):
                 assert headers["hue"] == "200"
                 break
     assert alice.patch("/api/me", json={"display_name": "", "avatar_hue": 1}).status_code == 400
+
+
+# --------------------------------------------------------- delete for everyone ---
+
+def stored_body(message_id: int) -> tuple[str, float | None]:
+    """What the database itself holds for a message (body, deleted_at)."""
+    import sqlite3
+    with sqlite3.connect(config.DB_PATH) as db:
+        return db.execute("SELECT body, deleted_at FROM messages WHERE id = ?", (message_id,)).fetchone()
+
+
+def test_delete_for_everyone_over_websocket_reaches_both_and_wipes_text(phones):
+    alice, bob = phones
+    with alice.websocket_connect("/ws") as alice_ws, bob.websocket_connect("/ws") as bob_ws:
+        hello(alice_ws)
+        hello(bob_ws)
+        alice_ws.send_text(hsp.encode("SEND", {"msg-id": new_id(), "to": "bob", "enc": "none"}, "oops"))
+        ack, _ = receive_until(alice_ws, "ACK")
+        receive_until(bob_ws, "MSG")
+
+        alice_ws.send_text(hsp.encode("DELETE", {"id": ack["id"]}))
+        for ws in (alice_ws, bob_ws):          # the sender's phone AND the recipient's
+            headers, _ = receive_until(ws, "DELETED")
+            assert headers["id"] == ack["id"] and headers["from"] == "alice" and headers["to"] == "bob"
+
+    body, deleted_at = stored_body(int(ack["id"]))
+    assert body == "" and deleted_at is not None          # the text is really gone from the server
+    history = bob.get("/api/messages").json()["messages"]
+    assert history[0]["deleted"] is True and history[0]["body"] == ""
+
+
+def test_delete_over_http_and_only_your_own_messages(phones):
+    alice, bob = phones
+    sent = alice.post("/api/messages", json={"client_msg_id": new_id(), "to": "bob", "body": "x"}).json()
+    assert bob.delete(f"/api/messages/{sent['id']}").status_code == 404     # not bob's message
+    assert alice.delete("/api/messages/99999").status_code == 404           # does not exist
+    r = alice.delete(f"/api/messages/{sent['id']}")
+    assert r.status_code == 200 and r.json()["id"] == sent["id"]
+    assert alice.delete(f"/api/messages/{sent['id']}").status_code == 200   # twice is harmless
+    assert stored_body(sent["id"])[0] == ""
+
+
+def test_offline_phone_learns_about_deletions_on_reconnect(phones):
+    alice, bob = phones
+    first = alice.post("/api/messages", json={"client_msg_id": new_id(), "to": "bob", "body": "a"}).json()
+    alice.post("/api/messages", json={"client_msg_id": new_id(), "to": "bob", "body": "b"})
+    with bob.websocket_connect("/ws") as bob_ws:          # bob gets both, then goes offline
+        backlog = hello(bob_ws)
+    last = int(backlog[-1][0]["id"])
+    alice.delete(f"/api/messages/{first['id']}")          # deleted while bob is away
+
+    with bob.websocket_connect("/ws") as bob_ws:
+        bob_ws.send_text(hsp.encode("HELLO", {"last-id": last}))
+        seen = []
+        while True:
+            command, headers, _ = hsp.decode(bob_ws.receive_text())
+            seen.append(command)
+            if command == "DELETED":
+                assert headers["id"] == str(first["id"])
+            if command == "SYNCED":
+                break
+    assert "DELETED" in seen and "MSG" not in seen      # told about the deletion, nothing re-sent

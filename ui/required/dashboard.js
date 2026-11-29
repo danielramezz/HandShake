@@ -1,10 +1,13 @@
 /*
  * Server dashboard: subscribes to /api/metrics/stream (Server-Sent Events,
- * one JSON snapshot per second) and draws tiles, two small SVG charts,
- * the open-socket table and the event log.
+ * one JSON snapshot per second) and draws the sparklines, two small SVG
+ * charts, the open-socket table and the event log.
+ * A second stream (/api/metrics/packets) reports each message as it happens;
+ * extras/observatory.js turns it into the moving picture at the top.
  */
 
 import { $, el, avatar, formatBytes, formatDuration } from "./utils.js";
+import { createObservatory } from "../extras/observatory.js"; // extra: live network picture
 
 // Follow the theme chosen in the chat app (stored in localStorage).
 try {
@@ -62,6 +65,15 @@ function connect() {
 }
 connect();
 
+// The picture needs time to load (three.js); the numbers below never wait for it.
+let observatory = null;
+createObservatory($("#obs-stage")).then((o) => {
+  observatory = o;
+  if (latest) observatory.setSockets(latest.connection_list);
+  // Connect only now: packets that arrive before the picture exists would be lost anyway.
+  new EventSource("/api/metrics/packets").onmessage = (e) => observatory.packet(JSON.parse(e.data));
+}).catch((err) => console.warn("Observatory:", err));
+
 function setLive(on) {
   $("#live").classList.toggle("on", on);
   $("#live-text").textContent = on ? "Live" : "Reconnecting…";
@@ -104,10 +116,13 @@ function render(s) {
   $("#t-rate").textContent = s.rates_now.messages_per_s;
   $("#t-peak").textContent = Math.max(0, ...s.history.map((h) => h.messages));
   const bps = s.rates_now.bytes_in_per_s + s.rates_now.bytes_out_per_s;
+  renderSparklines(s, rtts, bps);
+  if (observatory) observatory.setSockets(s.connection_list);
+  $("#obs-empty").hidden = s.connection_list.length > 0;
   $("#t-bps").textContent = `${formatBytes(bps)}/s`;
   $("#t-bps").title = `total ${formatBytes(s.totals.bytes_in)} in · ${formatBytes(s.totals.bytes_out)} out`;
   $("#t-total").textContent = s.messages.total_stored;
-  $("#t-by-proto").textContent = `since start: ${s.messages.by_protocol.ws || 0} WS · ${s.messages.by_protocol.http || 0} HTTP`;
+  $("#t-by-proto").textContent = `${s.messages.by_protocol.ws || 0} HSP · ${s.messages.by_protocol.http || 0} HTTP`;
   $("#t-proc").textContent = s.processing_ms.avg === null ? "-" : `${s.processing_ms.avg.toFixed(2)} ms`;
   $("#t-proc").title = s.processing_ms.p95 === null ? "validate + store + queue" : `p95 ${s.processing_ms.p95.toFixed(2)} ms`;
   $("#t-dups").textContent = s.messages.duplicates_rejected;
@@ -125,6 +140,41 @@ function render(s) {
 
   renderConnections(s);
   renderLog(s.events);
+}
+
+// ------------------------------------------------------------ sparklines ---
+
+// The server keeps 60 s of messages and bytes. The other three numbers are
+// remembered here, from the moment this page was opened.
+const seen = { conns: [], rtt: [], errors: [] };
+let lastErrors = null;
+
+function renderSparklines(s, rtts, bps) {
+  const remember = (list, value) => { list.push(value); if (list.length > 60) list.shift(); };
+  remember(seen.conns, s.connections.total);
+  remember(seen.rtt, rtts.length ? rtts.reduce((a, b) => a + b, 0) / rtts.length : null);
+  remember(seen.errors, lastErrors === null ? 0 : s.errors - lastErrors); // new errors in this second
+  lastErrors = s.errors;
+
+  sparkline($("#sp-conns"), seen.conns, "Active connections");
+  sparkline($("#sp-rate"), s.history.map((h) => h.messages), "Messages per second");
+  sparkline($("#sp-bps"), s.history.map((h) => h.bytes_in + h.bytes_out), "Bytes per second");
+  sparkline($("#sp-rtt"), seen.rtt, "Average round trip in milliseconds");
+  sparkline($("#sp-errors"), seen.errors, "New protocol errors per second");
+}
+
+/** 60 slots from left (old) to right (now), zero at the bottom. null = no value yet. */
+function sparkline(target, values, name) {
+  const max = Math.max(1, ...values.filter((v) => v !== null));
+  const points = values.map((v, i) => (v === null ? null : [200 - (values.length - 1 - i) * (200 / 59), 29 - (v / max) * 27]));
+  let path = "";
+  points.forEach((p, i) => { if (p) path += `${points[i - 1] ? "L" : "M"}${p[0].toFixed(1)},${p[1].toFixed(1)}`; });
+  const end = points.filter(Boolean).at(-1);
+  target.setAttribute("viewBox", "0 0 200 30");
+  target.setAttribute("preserveAspectRatio", "none");
+  target.setAttribute("role", "img");
+  target.setAttribute("aria-label", `${name}, last 60 seconds, highest ${Math.round(max * 10) / 10}`);
+  target.replaceChildren(svg("path", { d: path }), ...(end ? [svg("path", { class: "end", d: `M${end[0]},${end[1]}h0.01` })] : []));
 }
 
 // --------------------------------------------------------- chart helpers ---
@@ -304,7 +354,7 @@ function renderConnections(s) {
   }
   $("#conn-rows").replaceChildren(...rows.map((c) => el("tr", {},
     el("td", {}, el("div", { class: "user" }, avatar({ username: c.username, display_name: c.username }), c.username)),
-    el("td", {}, el("span", { class: `proto-tag ${c.protocol}` }, el("i"), c.protocol === "ws" ? "WebSocket" : "HTTP/SSE")),
+    el("td", {}, el("span", { class: `proto-tag ${c.protocol}` }, el("i"), c.protocol === "ws" ? "HSP/WebSocket" : "HTTP/SSE")),
     el("td", {}, el("span", { class: `via-tag ${c.via}`, text: c.via === "internet" ? "Internet (tunnel)" : "Wi-Fi" })),
     el("td", { class: "mono", text: c.client }),
     el("td", { class: "mono", text: c.server }),
@@ -315,6 +365,10 @@ function renderConnections(s) {
 
 function renderLog(events) {
   const list = $("#log");
+  if (!events.length) { // the log always has "server started", so empty = we came through the tunnel
+    list.replaceChildren(el("li", { text: "Names, addresses and the event log are shown only on the server's own network." }));
+    return;
+  }
   // The server sends the last 30 events; redraw only when the newest one changed.
   const newest = events.length ? `${events.length}|${events[events.length - 1].time}|${events[events.length - 1].text}` : "";
   if (newest === lastLogKey && list.children.length) return;

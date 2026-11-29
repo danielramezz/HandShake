@@ -26,13 +26,19 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import urllib.request
 from pathlib import Path
 from typing import Callable
 
 WINDOWS_DOWNLOAD = ("https://github.com/cloudflare/cloudflared/releases/latest/download/"
                     "cloudflared-windows-amd64.exe")
-PUBLIC_URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+# Not api.trycloudflare.com: that is Cloudflare's own service, and it appears in ERROR lines.
+PUBLIC_URL_RE = re.compile(r"https://(?!api\.)[a-z0-9-]+\.trycloudflare\.com")
+CONNECTED_TEXT = "Registered tunnel connection"
+MAX_TRIES = 5              # Cloudflare's free service sometimes does not answer the first time
+RETRY_SECONDS = 5
+DNS_SETTLE_SECONDS = 10     # the new name needs a moment to spread through DNS
 
 
 def find_cloudflared(tools_dir: Path) -> str | None:
@@ -70,8 +76,9 @@ def _download(url: str, target: Path) -> None:
 
 def start_tunnel(origin_url: str, tools_dir: Path, on_public_url: Callable[[str], None]):
     """
-    Start `cloudflared tunnel --url <origin>` in the background.
-    on_public_url(url) is called once, as soon as Cloudflare assigns the address.
+    Start `cloudflared tunnel --url <origin>` in the background (a thread).
+    on_public_url(url) is called once, when the tunnel is really connected.
+    If Cloudflare does not answer, we try again a few times.
     """
     try:
         exe = find_cloudflared(tools_dir)
@@ -83,23 +90,47 @@ def start_tunnel(origin_url: str, tools_dir: Path, on_public_url: Callable[[str]
               "other systems: https://github.com/cloudflare/cloudflared/releases")
         return None
 
-    process = subprocess.Popen(
-        [exe, "tunnel", "--no-autoupdate", "--url", origin_url,
-         "--no-tls-verify"],            # our certificate is self-signed (local CA)
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
-    )
+    command = [exe, "tunnel", "--no-autoupdate", "--url", origin_url,
+               "--no-tls-verify"]       # our certificate is self-signed (local CA)
+
+    def keep_trying():
+        for attempt in range(1, MAX_TRIES + 1):
+            connected, last_error = run_once(command, on_public_url)
+            if connected:
+                print("  Remote access stopped. Restart with --share to get a new link.", flush=True)
+                return
+            print(f"  Remote access: try {attempt} of {MAX_TRIES} failed. {last_error}", flush=True)
+            time.sleep(RETRY_SECONDS)
+        print("  Remote access unavailable right now. Wi-Fi mode still works.", flush=True)
+
+    thread = threading.Thread(target=keep_trying, daemon=True)
+    thread.start()
+    return thread
+
+
+def run_once(command: list[str], on_public_url: Callable[[str], None]) -> tuple[bool, str]:
+    """
+    Run cloudflared until it ends. Returns (was it ever connected?, its last error line).
+    The link is announced only when the tunnel is connected AND its name had time to spread
+    through DNS: whoever asks too early gets "no such name", and the phone or the Wi-Fi
+    router remembers that negative answer for a while (DNS caching).
+    """
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               text=True, bufsize=1, encoding="utf-8", errors="replace")
     atexit.register(process.terminate)  # stop the tunnel when the server stops
-
-    def watch_output():
-        announced = False
-        for line in process.stdout:     # keep reading so the pipe never fills up
-            match = PUBLIC_URL_RE.search(line)
-            if match and not announced:
-                announced = True
-                on_public_url(match.group(0))
-
-    threading.Thread(target=watch_output, daemon=True).start()
-    return process
+    url, connected, last_error = None, False, ""
+    for line in process.stdout:         # keep reading so the pipe never fills up
+        match = PUBLIC_URL_RE.search(line)
+        if match:
+            url = match.group(0)
+        if " ERR " in line or "failed to" in line:
+            last_error = line.strip()
+        if url and not connected and CONNECTED_TEXT in line:
+            connected = True
+            time.sleep(DNS_SETTLE_SECONDS)
+            on_public_url(url)
+    process.wait()
+    return connected, last_error
 
 
 def real_client(peer_ip: str, peer_port: int, headers) -> tuple[str, int, str]:

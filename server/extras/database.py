@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS messages (
     protocol      TEXT    NOT NULL,   -- 'ws' or 'http' (for statistics)
     sent_at       REAL,               -- sender's clock (ms)
     server_ts     REAL    NOT NULL,   -- server's clock (ms)
+    deleted_at    REAL,               -- "delete for everyone": when (body is then wiped)
     UNIQUE (sender_id, client_msg_id) -- duplicate protection
 );
 
@@ -61,9 +62,14 @@ CREATE TABLE IF NOT EXISTS receipts (
 """
 
 # Columns added after the first version. _migrate() adds them to old databases.
-NEW_USER_COLUMNS = {
-    "last_seen": "REAL",          # when the user's last socket closed (ms)
-    "avatar_hue": "INTEGER",      # chosen avatar colour 0-359 (NULL = automatic)
+NEW_COLUMNS = {
+    "users": {
+        "last_seen": "REAL",          # when the user's last socket closed (ms)
+        "avatar_hue": "INTEGER",      # chosen avatar colour 0-359 (NULL = automatic)
+    },
+    "messages": {
+        "deleted_at": "REAL",         # set by "delete for everyone"
+    },
 }
 
 
@@ -81,10 +87,11 @@ def init(path: Path) -> None:
 
 def _migrate() -> None:
     """Add columns that older database files do not have yet."""
-    existing = {row["name"] for row in _conn.execute("PRAGMA table_info(users)")}
-    for name, sql_type in NEW_USER_COLUMNS.items():
-        if name not in existing:
-            _conn.execute(f"ALTER TABLE users ADD COLUMN {name} {sql_type}")
+    for table, columns in NEW_COLUMNS.items():
+        existing = {row["name"] for row in _conn.execute(f"PRAGMA table_info({table})")}
+        for name, sql_type in columns.items():
+            if name not in existing:
+                _conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}")
 
 
 def _db() -> sqlite3.Connection:
@@ -167,7 +174,7 @@ def delete_session(token: str) -> None:
 
 _MESSAGE_SELECT = """
     SELECT m.id, m.client_msg_id, m.body, m.encrypted, m.protocol,
-           m.sent_at, m.server_ts,
+           m.sent_at, m.server_ts, m.deleted_at,
            s.username AS sender, r.username AS recipient
     FROM messages m
     JOIN users s ON s.id = m.sender_id
@@ -187,6 +194,7 @@ def _to_public(row: sqlite3.Row) -> dict:
         "protocol": row["protocol"],
         "sent_at": row["sent_at"],
         "server_ts": row["server_ts"],
+        "deleted": row["deleted_at"] is not None,   # then body is "" (the text is gone)
     }
 
 
@@ -223,6 +231,40 @@ def messages_after(user_id: int, after_id: int) -> list[dict]:
         (user_id, user_id, after_id),
     )
     return [_to_public(r) for r in rows]
+
+
+def get_message_owner(message_id: int) -> dict | None:
+    """Who sent a message and to whom (for permission checks), or None."""
+    row = _db().execute("SELECT id, client_msg_id, sender_id, recipient_id, deleted_at FROM messages WHERE id = ?",
+                        (message_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def delete_message(message_id: int) -> float:
+    """
+    "Delete for everyone": wipe the text but keep the row, so both phones can
+    still show "This message was deleted" in the right place and the ids stay
+    a gap-free sequence for offline sync. Returns when it was deleted (ms).
+    """
+    stamp = now_ms()
+    _db().execute("UPDATE messages SET body = '', deleted_at = ? WHERE id = ? AND deleted_at IS NULL",
+                  (stamp, message_id))
+    _db().commit()
+    return _db().execute("SELECT deleted_at FROM messages WHERE id = ?", (message_id,)).fetchone()[0]
+
+
+def deleted_up_to(user_id: int, up_to: int) -> list[dict]:
+    """
+    Deleted messages of this user with id <= up_to: the ones a reconnecting phone
+    may still have in its cache (newer ones arrive in the backlog, already marked).
+    """
+    rows = _db().execute(
+        "SELECT m.id, m.client_msg_id, m.deleted_at, s.username AS sender, r.username AS recipient FROM messages m "
+        "JOIN users s ON s.id = m.sender_id JOIN users r ON r.id = m.recipient_id "
+        "WHERE (m.sender_id = ? OR m.recipient_id = ?) AND m.id <= ? AND m.deleted_at IS NOT NULL ORDER BY m.id",
+        (user_id, user_id, up_to))
+    return [{"type": "deleted", "id": r["id"], "client_msg_id": r["client_msg_id"], "from": r["sender"], "to": r["recipient"],
+             "deleted_at": r["deleted_at"]} for r in rows]
 
 
 def latest_message_id(sender_id: int, recipient_id: int) -> int:

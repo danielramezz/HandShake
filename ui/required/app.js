@@ -6,6 +6,9 @@
  *   transport-http.js  Protocol 2: HTTP POST + SSE       } swappable at runtime
  *   store.js           local cache + outbox (no loss / no duplicates)
  *   crypto.js          AES-GCM end-to-end encryption
+ *   motion.js          transmission effects (packets, ticks, ciphertext)
+ *   inspector.js       long-press a message to see its raw packet
+ *   wallpapers.js      backgrounds behind chats (and on the landing page)
  *   sound.js           message sound   ·   password.js   sign-up strength meter
  *   app.js (this)      state, UI rendering, event wiring
  */
@@ -15,7 +18,11 @@ import { WsTransport } from "./transport-ws.js";
 import { HttpTransport } from "./transport-http.js";
 import { Store, settings, messageKey } from "./store.js";
 import * as e2ee from "../extras/crypto.js";          // extra: secret chats
-import { $, el, icon, avatar, formatTime, dayLabel, shortStamp, uuid, lastSeenText, formatBytes } from "./utils.js";
+import { $, el, icon, avatar, initials, AVATAR_STYLES, formatTime, dayLabel, shortStamp, uuid, lastSeenText, formatBytes } from "./utils.js";
+import * as motion from "../extras/motion.js";         // extra: transmission effects
+import { Inspector } from "../extras/inspector.js";    // extra: packet inspector
+import { swipeable, closeSwipe, dragging } from "../extras/swipe.js"; // extra: swipe for actions
+import { applyWallpaper, wallpaperPicker } from "../extras/wallpapers.js"; // extra: wallpapers
 import { playPop } from "../extras/sound.js";          // extra: message sound
 import { passwordStrength } from "../extras/password.js"; // extra: sign-up hint
 
@@ -23,7 +30,9 @@ const RETRY_MS = 4000;      // resend an un-ACKed message after this long
 const FLUSH_EVERY_MS = 2000;
 const TYPING_SHOW_MS = 4500; // how long "typing…" stays after the last signal
 const TYPING_SEND_MS = 2500; // send at most one TYPING signal per 2.5 s
-const APP_VERSION = "1.2";
+const APP_VERSION = "1.3";
+const SESSION_HINT = "hs:signedIn"; // set while signed in on this browser (see boot)
+const IS_IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 
 const state = {
   me: null,               // { username, display_name }
@@ -36,13 +45,17 @@ const state = {
   plain: new Map(),       // messageKey -> decrypted text (null = failed)
   inFlight: new Map(),    // clientMsgId -> time of last send attempt
   sendStarted: new Map(), // clientMsgId -> performance.now() of last attempt
-  shown: new Set(),       // messages already on screen (only NEW ones get the pop-in animation)
+  sends: new Map(),       // clientMsgId -> how many times it was handed to the network
+  codes: new Map(),       // "peer|password" -> safety code (shown on the lock badge)
+  shown: new Set(),       // messages already on screen (only NEW ones are animated)
   syncing: true,          // true until SYNCED: no sounds/banners for old messages
   typing: new Map(),      // username -> time until which "typing…" is shown
   receiptsSent: { delivered: new Map(), read: new Map() }, // peer -> highest id reported
   unreadMarker: null,     // id after which the "unread messages" divider is drawn
   newBelow: 0,            // new messages that arrived while scrolled up
   lastTypingSent: 0,
+  filter: "all",          // chat list tab: all | online | unread | secret
+  deleting: new Set(),    // keys of my messages I asked the server to delete (for the toast)
 };
 
 // Users see the friendly name; the technical name appears only under Settings -> Advanced.
@@ -61,6 +74,9 @@ boot();
 
 async function boot() {
   try {
+    // Never signed in on this browser: show the sign-in form at once, without
+    // asking the server first (that question would only get "401 not signed in").
+    if (!mayHaveSession()) throw new Error("no session");
     const { user } = await api.me();
     enterApp(user);
   } catch {
@@ -70,6 +86,14 @@ async function boot() {
   }
 }
 
+/** Remembers that this browser signed in (the session itself is the HttpOnly cookie). */
+function mayHaveSession() {
+  try { return localStorage.getItem(SESSION_HINT) === "1"; } catch { return true; } // storage blocked: ask the server
+}
+function rememberSession(on) {
+  try { if (on) localStorage.setItem(SESSION_HINT, "1"); else localStorage.removeItem(SESSION_HINT); } catch { /* ignore */ }
+}
+
 // =================================================================== auth ===
 
 let authMode = "login";
@@ -77,29 +101,40 @@ let authMode = "login";
 function showAuth() {
   $("#auth").hidden = false;
   $("#app").hidden = true;
-  const secure = location.protocol === "https:";
-  $("#secure-badge").replaceChildren(icon(secure ? "lock" : "unlock"), secure ? "Secure connection" : "Not secure");
-  $("#secure-badge").classList.toggle("warn", !secure);
-  $("#server-host").textContent = REMOTE ? "Remote access" : location.host;
-  // Trusting our own certificate only matters on the Wi-Fi; the remote link already has a trusted one.
-  $("#cert-hint").hidden = !secure || REMOTE;
+  // Trusting our own certificate only matters for iPhones on the Wi-Fi (the remote link has a trusted one).
+  // Everything else technical (secure connection, server address) is in Settings -> Advanced -> About.
+  $("#cert-hint").hidden = !IS_IOS || location.protocol !== "https:" || REMOTE;
+  try {
+    if (sessionStorage.getItem("hs:expired")) {
+      sessionStorage.removeItem("hs:expired");
+      $("#auth-error").textContent = "Please sign in again. Your unsent messages are kept.";
+    }
+  } catch { /* storage blocked: just no hint */ }
   $("#auth-form [name=username]").focus();
 }
 
-document.querySelectorAll(".auth-tabs button").forEach((tab) =>
-  tab.addEventListener("click", () => {
-    authMode = tab.dataset.mode;
-    document.querySelectorAll(".auth-tabs button").forEach((b) => b.classList.toggle("active", b === tab));
-    $("#auth").classList.toggle("register", authMode === "register");
-    $("#auth-submit").textContent = authMode === "register" ? "Create account" : "Sign in";
-    $("#auth-form [name=password]").autocomplete = authMode === "register" ? "new-password" : "current-password";
-    $("#auth-error").textContent = "";
-  }));
+/** "Don't have an account? Sign up" / "Already have an account? Sign in" */
+function setAuthMode(mode) {
+  authMode = mode;
+  const register = mode === "register";
+  $("#auth").classList.toggle("register", register);
+  $("#auth-title").textContent = register ? "Create your account on" : "Welcome to";
+  $("#auth-sub").textContent = register ? "No email or phone number needed." : "Chat with the people around you.";
+  $("#auth-submit").textContent = register ? "Create account" : "Sign in";
+  $("#switch-text").textContent = register ? "Already have an account?" : "Don't have an account?";
+  $("#auth-switch").textContent = register ? "Sign in" : "Sign up";
+  $("#auth-switch").dataset.mode = register ? "login" : "register";
+  $("#auth-form [name=password]").autocomplete = register ? "new-password" : "current-password";
+  $("#auth-error").textContent = "";
+  document.querySelectorAll("#auth-form .field").forEach((f) => f.classList.remove("invalid"));
+  $(register ? "#auth-form [name=display_name]" : "#auth-form [name=username]").focus();
+}
+$("#auth-switch").addEventListener("click", (e) => setAuthMode(e.currentTarget.dataset.mode));
 
+// The eye shows or hides both password boxes (sign up has two).
 $("#reveal").addEventListener("click", () => {
-  const input = $("#auth-form [name=password]");
-  const show = input.type === "password";
-  input.type = show ? "text" : "password";
+  const show = $("#auth-form [name=password]").type === "password";
+  for (const input of document.querySelectorAll("#auth-form [name=password], #auth-form [name=confirm]")) input.type = show ? "text" : "password";
   $("#reveal").replaceChildren(icon(show ? "eye-off" : "eye"));
   $("#reveal").setAttribute("aria-label", show ? "Hide password" : "Show password");
 });
@@ -111,12 +146,14 @@ $("#auth-form [name=password]").addEventListener("input", (e) => {
 });
 
 /** Same rules as the server (server/extras/auth.py), checked early for instant feedback. */
-function validateAuth(username, displayName, password) {
+function validateAuth(username, displayName, password, confirm) {
   if (authMode === "register") {
+    if (!displayName) return ["name-field", "Please enter a display name"];
     if (!/^[a-z0-9_]{3,20}$/.test(username)) return ["username-field", "Username: 3-20 characters, a-z, 0-9 or _"];
-    if (!displayName) return [null, "Please enter a display name"];
   }
   if (password.length < 6) return ["password-field", "Password must be at least 6 characters"];
+  // Only on this phone: the server never sees the second copy.
+  if (authMode === "register" && confirm !== password) return ["confirm-field", "The two passwords are not the same"];
   return null;
 }
 
@@ -135,7 +172,7 @@ $("#auth-form").addEventListener("submit", async (event) => {
   const username = String(form.get("username")).trim().toLowerCase();
   const password = String(form.get("password"));
   const displayName = String(form.get("display_name") || "").trim();
-  const problem = validateAuth(username, displayName, password);
+  const problem = validateAuth(username, displayName, password, String(form.get("confirm") || ""));
   if (problem) {
     authError(...problem);
     return;
@@ -162,6 +199,7 @@ $("#auth-form").addEventListener("submit", async (event) => {
 // ============================================================ app start ===
 
 async function enterApp(user) {
+  rememberSession(true);
   state.me = user;
   state.store = new Store(user.username);
   $("#auth").hidden = true;
@@ -206,7 +244,26 @@ async function refreshUsers() {
     const { users } = await api.users();
     state.users = new Map(users.map((u) => [u.username, u]));
   } catch (err) {
-    if (err.status === 401) location.reload(); // session gone: back to login
+    if (err.status === 401) loginExpired();
+  }
+}
+
+/** The server no longer knows our login: back to sign-in, keeping the outbox. */
+function loginExpired() {
+  if (state.expired) return;
+  state.expired = true;
+  if (state.transport) state.transport.stop();
+  state.store.persistNow();
+  try { sessionStorage.setItem("hs:expired", "1"); } catch { /* ignore */ }
+  location.reload();
+}
+
+/** A connection attempt failed: is the server unreachable, or is our login gone? */
+async function checkLogin() {
+  try {
+    await api.me();
+  } catch (err) {
+    if (err.status === 401) loginExpired();
   }
 }
 
@@ -217,12 +274,22 @@ function startTransport(name) {
     onMessage: handleMessage,
     onAck: handleAck,
     onReject: handleReject,
+    onDeleted: handleDeleted,
+    onDeleteFailed: (m, err) => toast(`Could not delete: ${err.message}`),
     onPresence: handlePresence,
     onReceipt: handleReceipt,
     onTyping: handleTyping,
     onSynced: handleSynced,
-    onRtt: (ms) => { state.rtt = ms; renderConn(); },
+    onRtt: (ms) => { state.rtt = ms; renderConn(); if (state.peer) renderPeerHeader(); },
     onBlocked: fallBackToHttp,
+    onConnectFailed: checkLogin,
+    onLoginExpired: loginExpired,
+    onSending: (clientMsgId) => {
+      state.sendStarted.set(clientMsgId, performance.now()); // the ACK clock starts now
+      state.store.markAttempted(clientMsgId);
+      showSending(clientMsgId);
+    },
+    onRaw: (frame) => inspector.record(frame), // a copy of the raw frame, for the packet inspector
   };
   const Transport = name === "http" ? HttpTransport : WsTransport;
   state.transport = new Transport(handlers, () => state.store.lastId);
@@ -261,18 +328,29 @@ function setStatus(status) {
 /** A message arrived (live, or as part of an offline sync). */
 function handleMessage(msg) {
   const mine = msg.from === state.me.username;
-  const isNew = state.store.upsert({ ...msg, status: "sent" });
+  // ackOnly: false = this id came through the receiving channel (see Store.lastId).
+  const isNew = state.store.upsert({ ...msg, status: "sent", ackOnly: false });
   if (mine) {
     // Our own message came back from the server: it is confirmed.
     state.store.removeFromOutbox(msg.clientMsgId);
+    showAnswered(msg.clientMsgId);
   } else {
     if (isNew) state.store.upsert({ ...state.store.get(messageKey(msg)), receivedAt: Date.now() });
     state.typing.delete(msg.from); // they stopped typing: the message is here
     if (!state.users.has(msg.from)) refreshUsers().then(renderChatList); // someone new registered
-    if (isNew && !state.syncing) notifyIncoming(msg);
+    if (isNew && !state.syncing && !msg.deleted) notifyIncoming(msg);
     scheduleReceipts(); // tell the sender it was delivered (or read)
   }
   scheduleRender();
+}
+
+/** A message was deleted for everyone (by its sender, maybe on another of my phones). */
+function handleDeleted({ clientMsgId, from }) {
+  const key = `${from}:${clientMsgId}`;
+  state.plain.delete(key);                 // forget any decrypted copy too
+  const changed = state.store.markDeleted(key);
+  if (state.deleting.delete(key)) toast("Deleted for everyone");
+  if (changed) scheduleRender();
 }
 
 /** The server confirmed it stored one of our messages. */
@@ -289,7 +367,10 @@ function handleAck(ack) {
     serverTs: ack.serverTs,
     status: "sent",
     ackMs: started ? Math.round(performance.now() - started) : msg.ackMs,
+    // Known only from the ACK until the copy arrives on the stream (Store.lastId).
+    ackOnly: msg.ackOnly !== false,
   });
+  showAnswered(ack.clientMsgId);
   scheduleRender();
 }
 
@@ -299,7 +380,30 @@ function handleReject({ clientMsgId, reason }) {
   const msg = state.store.get(`${state.me.username}:${clientMsgId}`);
   if (msg) state.store.upsert({ ...msg, status: "failed", error: reason });
   toast(`Message not sent: ${reason}`);
+  showAnswered(clientMsgId);
   scheduleRender();
+}
+
+// ---- transmission effects: real network events shown on the message's row ---
+
+const myRow = (clientMsgId) => rows.get(`${state.me.username}:${clientMsgId}`);
+
+/** The transport hands a message to the network. The 2nd time is a retransmission. */
+function showSending(clientMsgId) {
+  const times = (state.sends.get(clientMsgId) || 0) + 1;
+  state.sends.set(clientMsgId, times);
+  const row = myRow(clientMsgId);
+  if (row && times === 1) motion.outgoing(row, state.transport.name);
+  if (row && times > 1) {
+    motion.retransmitted(row, state.transport.name);
+    scheduleRender(); // shows "sent again"
+  }
+}
+
+/** The server answered (ACK, ERROR, or our own copy came back). */
+function showAnswered(clientMsgId) {
+  const row = myRow(clientMsgId);
+  if (row) motion.acknowledged(row);
 }
 
 /** Someone came online / went offline / changed their name or colour. */
@@ -406,9 +510,10 @@ const STATUS_ICON = {
   failed: ["alert", "Not sent"],
 };
 
-function statusIcon(m) {
-  const s = deliveryState(m);
-  return el("span", { class: `status ${s}`, title: STATUS_ICON[s][1] }, icon(STATUS_ICON[s][0], "icon tiny"));
+/** fresh = the state has just changed on screen, so the tick draws itself. */
+function statusIcon(s, fresh = false) {
+  return el("span", { class: `status ${s} ${fresh ? "fresh" : ""}`, title: STATUS_ICON[s][1], role: "img", "aria-label": STATUS_ICON[s][1] },
+    icon(STATUS_ICON[s][0], "icon tiny"));
 }
 
 // ======================================================== notifications ===
@@ -456,10 +561,7 @@ function flushOutbox() {
   for (const pending of state.store.outbox) {
     const last = state.inFlight.get(pending.clientMsgId);
     if (last && now - last < RETRY_MS) continue;
-    if (t.send(pending)) {
-      state.inFlight.set(pending.clientMsgId, now);
-      state.sendStarted.set(pending.clientMsgId, performance.now());
-    }
+    if (t.send(pending)) state.inFlight.set(pending.clientMsgId, now);
   }
 }
 
@@ -498,6 +600,7 @@ async function sendCurrentText() {
   state.store.upsert(msg);
   state.store.addToOutbox(msg);  // saved BEFORE sending: survives a crash/reload
   render();
+  if (encrypted) motion.scramble($(".text", myRow(msg.clientMsgId)), body); // the real ciphertext
   scrollToBottom(true);
   flushOutbox();
 }
@@ -559,44 +662,79 @@ function renderConn() {
 
 function previewText(msg, withYou = true) {
   if (!msg) return "No messages yet";
+  if (msg.deleted) return msg.from === state.me.username ? "You deleted this message" : "This message was deleted";
   const mine = withYou && msg.from === state.me.username ? "You: " : "";
+  if (msg.status === "failed") return "Not sent";
   if (msg.encrypted && !isDecrypted(msg)) return mine + "Secret message";
   return mine + (msg.encrypted ? state.plain.get(messageKey(msg)) : msg.body);
 }
 
 const isDecrypted = (msg) => typeof state.plain.get(messageKey(msg)) === "string";
 
+// The tabs above the list. Each one is a plain question about real data.
+const FILTERS = {
+  all: () => true,
+  online: (i) => i.user.online,
+  unread: (i) => i.unread > 0,
+  secret: (i) => Boolean(state.store.secrets[i.user.username]),
+  archived: () => true,
+};
+const FILTER_EMPTY = {
+  archived: ["Nothing archived", "Swipe a chat to the left to archive it."],
+  online: ["Nobody else is online", "People appear here while their app is open."],
+  unread: ["All caught up", "No unread messages."],
+  secret: ["No secret chats yet", "Open a chat and tap the lock to start one."],
+};
+
+let listWaiting = false; // the list changed while a finger was dragging one of its rows
+
 function renderChatList() {
   if (!state.store) return;
+  if (dragging) { listWaiting = true; return; } // redraw after the swipe, not under the finger
+  listWaiting = false;
   const me = state.me.username;
+  const archived = state.store.archived;
   const query = $("#search").value.trim().toLowerCase();
-  const items = [...state.users.values()]
-    .filter((u) => !query || u.username.includes(query) || u.display_name.toLowerCase().includes(query))
-    .map((u) => ({ user: u, last: state.store.lastMessageWith(me, u.username), unread: state.store.unreadCount(me, u.username) }))
+  const everyone = [...state.users.values()]
+    .map((u) => ({ user: u, last: state.store.lastMessageWith(me, u.username), unread: state.store.unreadCount(me, u.username) }));
+  renderOnlineNow(everyone);
+  const items = everyone
+    .filter((i) => !query || i.user.username.includes(query) || i.user.display_name.toLowerCase().includes(query))
+    // Archived chats only show in their own tab; every other tab leaves them out.
+    .filter((i) => (state.filter === "archived") === archived.has(i.user.username))
+    .filter(FILTERS[state.filter])
     .sort((a, b) => {
       const ta = a.last ? a.last.serverTs || a.last.sentAt : 0;
       const tb = b.last ? b.last.serverTs || b.last.sentAt : 0;
       return tb - ta || Number(b.user.online) - Number(a.user.online) || a.user.display_name.localeCompare(b.user.display_name);
     });
 
-  // Unread total: on the back button (phones) and in the browser tab title.
-  const totalUnread = items.reduce((sum, i) => sum + (i.user.username === state.peer ? 0 : i.unread), 0);
+  // Unread total: on the back button (phones) and in the browser tab title (all chats, any tab).
+  const totalUnread = everyone.reduce((sum, i) => sum + (i.user.username === state.peer ? 0 : i.unread), 0);
+
+  // The "Archived" tab exists only while something is archived.
+  const archivedTab = $('#tabs [data-filter="archived"]');
+  archivedTab.hidden = !archived.size;
+  archivedTab.textContent = `Archived ${archived.size || ""}`.trim();
+  if (!archived.size && state.filter === "archived") { selectTab("all"); return; }
   $("#back-badge").hidden = !totalUnread;
   $("#back-badge").textContent = totalUnread > 99 ? "99+" : totalUnread;
   document.title = totalUnread ? `(${totalUnread}) Handshake` : "Handshake";
 
   const list = $("#chat-list");
+  $("#list-h").textContent = { all: "Recent", online: "Online", unread: "Unread", secret: "Secret chats", archived: "Archived" }[state.filter];
+  const wasOpen = list.querySelector(".chat-row.swiped")?.dataset.peer; // keep a swiped row open
   if (!items.length) {
-    list.replaceChildren(el("li", { class: "list-empty" },
-      el("strong", { text: query ? "No match" : "No one here yet" }),
-      el("span", { text: query ? "Try another name." : `Ask your teammates to open ${location.host} and create an account.` })));
+    const [title, note] = query ? ["No match", "Try another name."]
+      : FILTER_EMPTY[state.filter] || ["No one here yet", `Ask your teammates to open ${location.host} and create an account.`];
+    list.replaceChildren(el("li", { class: "list-empty" }, el("strong", { text: title }), el("span", { text: note })));
     return;
   }
 
   list.replaceChildren(...items.map(({ user, last, unread }) => {
     const av = avatar(user);
     av.append(el("span", { class: `presence ${user.online ? "on" : ""}` }));
-    return el("li", {},
+    return el("li", { class: "chat-row", dataset: { peer: user.username } },
       el("button", {
         class: `chat-item ${user.username === state.peer ? "active" : ""}`,
         onclick: () => openChat(user.username),
@@ -604,18 +742,125 @@ function renderChatList() {
       av,
       el("div", { class: "chat-item-body" },
         el("div", { class: "row" },
-          el("span", { class: "name", text: user.display_name }),
+          el("span", { class: "name", dir: "auto" }, user.display_name,
+            state.store.secrets[user.username] ? icon("lock", "icon") : null),
           last ? el("span", { class: "time", text: shortStamp(last.serverTs || last.sentAt) }) : null),
         el("div", { class: "row" },
           isTyping(user.username)
             ? el("span", { class: "preview typing", text: "typing…" })
-            : el("span", { class: "preview" },
-              last && last.from === me ? statusIcon(last) : null,
-              last && last.encrypted && !isDecrypted(last) ? icon("lock", "icon tiny") : null,
-              el("span", { class: "preview-text", text: previewText(last, false) })),
+            : el("span", { class: `preview ${last && last.status === "failed" ? "not-sent" : ""}` },
+              last && last.from === me && !last.deleted ? statusIcon(deliveryState(last)) : null,
+              last && last.encrypted && !last.deleted && !isDecrypted(last) ? icon("lock", "icon tiny") : null,
+              el("span", { class: "preview-text", dir: "auto", text: previewText(last, false) })),
           unread ? el("span", { class: "badge-count", text: unread > 99 ? "99+" : String(unread) }) : null))));
   }));
+  const again = wasOpen && list.querySelector(`.chat-row[data-peer="${CSS.escape(wasOpen)}"] .chat-item`);
+  if (again) listSwipe.open(again, false);
 }
+
+// ------------------------------------------------- swipe a chat: archive / delete
+
+const listSwipe = swipeable($("#list-scroll"), {
+  find(target) {
+    const row = target.closest(".chat-row");
+    if (!row) return null;
+    const peer = row.dataset.peer;
+    const isArchived = state.store.archived.has(peer);
+    row.querySelector(".swipe-actions")?.remove();
+    const actions = el("div", { class: "swipe-actions", inert: true },
+      el("button", { type: "button", class: "archive", onclick: () => { closeSwipe(false); archiveChat(peer, !isArchived); } },
+        icon("archive"), isArchived ? "Unarchive" : "Archive"),
+      el("button", { type: "button", class: "delete", onclick: () => { closeSwipe(false); deleteChat(peer); } },
+        icon("trash"), "Delete"));
+    row.append(actions);
+    return { row, mover: row.querySelector(".chat-item"), actions, dir: -1, width: actions.offsetWidth };
+  },
+  onSettled: () => { if (listWaiting) renderChatList(); },
+});
+// With a mouse: right-click a chat to show the same buttons.
+$("#list-scroll").addEventListener("contextmenu", (e) => {
+  if (!e.target.closest(".chat-row")) return;
+  e.preventDefault();
+  listSwipe.open(e.target);
+});
+
+function archiveChat(peer, on) {
+  state.store.setArchived(peer, on);
+  const name = state.users.get(peer)?.display_name || peer;
+  toast(on ? `${name} archived` : `${name} back in your chats`);
+  renderChatList();
+}
+
+/** Delete a chat: its messages disappear from THIS phone ("delete for me" on all of them). */
+async function deleteChat(peer) {
+  const name = state.users.get(peer)?.display_name || peer;
+  const ok = await confirmAction({
+    title: `Delete your chat with ${name}?`,
+    text: `Its messages disappear from this phone. ${name.split(" ")[0]} keeps their copy, and new messages will still arrive.`,
+    ok: "Delete chat",
+  });
+  if (!ok) return;
+  for (const m of state.store.conversation(state.me.username, peer)) {
+    if (m.from === state.me.username && state.store.canCancel(m.clientMsgId)) {   // never sent: don't send it
+      state.transport.cancel(m.clientMsgId);
+      state.store.removeFromOutbox(m.clientMsgId);
+    }
+    if (m.status === "failed") state.store.removeFromOutbox(m.clientMsgId);
+    state.store.hide(messageKey(m));
+  }
+  state.store.setArchived(peer, false);
+  if (state.peer === peer) history.back(); // leave the (now empty) chat
+  toast("Chat deleted");
+  render();
+}
+
+/** A small "are you sure?" sheet. Resolves true only if the red button was pressed. */
+function confirmAction({ title, text, ok }) {
+  return new Promise((resolve) => {
+    const dialog = $("#confirm");
+    $("#confirm-title").textContent = title;
+    $("#confirm-text").textContent = text;
+    $("#confirm-ok").textContent = ok;
+    let answer = false;
+    $("#confirm-ok").onclick = () => { answer = true; dialog.close(); };
+    dialog.addEventListener("close", () => resolve(answer), { once: true });
+    dialog.showModal();
+  });
+}
+
+/** The round "online now" row above the list: real presence, tap to open the chat. */
+function renderOnlineNow(everyone) {
+  const online = everyone.filter((i) => i.user.online)
+    .sort((a, b) => b.unread - a.unread || a.user.display_name.localeCompare(b.user.display_name));
+  const row = $("#online-now");
+  row.hidden = !online.length || Boolean($("#search").value.trim());
+  row.replaceChildren(...online.map(({ user, unread }) => {
+    const av = avatar(user);
+    if (unread) av.append(el("span", { class: "count", text: unread > 99 ? "99+" : String(unread) }));
+    return el("button", { type: "button", class: "online-person", onclick: () => openChat(user.username), "aria-label": `${user.display_name}, online` },
+      av, el("span", { dir: "auto", text: user.display_name.split(" ")[0] }));
+  }));
+}
+
+// tabs, search and the "+" button
+function selectTab(filter) {
+  state.filter = filter;
+  document.querySelectorAll("#tabs [data-filter]").forEach((t) => t.setAttribute("aria-selected", String(t.dataset.filter === filter)));
+  $("#list-scroll").scrollTo({ top: 0 });
+  renderChatList();
+}
+document.querySelectorAll("#tabs [data-filter]").forEach((tab) => tab.addEventListener("click", () => {
+  selectTab(tab.dataset.filter);
+}));
+function toggleSearch(open = $("#search-box").hidden) {
+  $("#search-box").hidden = !open;
+  $("#search-btn").setAttribute("aria-expanded", String(open));
+  if (open) $("#search").focus();
+  else if ($("#search").value) { $("#search").value = ""; renderChatList(); }
+}
+$("#search-btn").addEventListener("click", () => toggleSearch());
+$("#new-chat").addEventListener("click", () => toggleSearch(true));
+$("#search").addEventListener("keydown", (e) => { if (e.key === "Escape") toggleSearch(false); });
 
 // ---------------------------------------------------------- conversation ---
 
@@ -623,6 +868,7 @@ function openChat(username) {
   const wasOpen = Boolean(state.peer);
   if (username !== state.peer) {
     state.shown = new Set(); // no animation when a chat first opens
+    rows.clear();            // the rows on screen belong to the previous chat
     // Remember where the unread messages start, to draw the divider there.
     const unread = state.store.unreadCount(state.me.username, username);
     state.unreadMarker = unread ? state.store.lastRead[username] || 0 : null;
@@ -651,6 +897,8 @@ function closeChat() {
 window.addEventListener("popstate", () => { if (state.peer) closeChat(); });
 $("#back").addEventListener("click", () => history.back());
 
+const MODE_CHIP = { ws: "HSP · wss", http: "HTTP · SSE" };
+
 function renderPeerHeader() {
   const user = state.users.get(state.peer) || { username: state.peer, display_name: state.peer };
   const av = avatar(user);
@@ -658,17 +906,154 @@ function renderPeerHeader() {
   $("#peer-avatar").replaceChildren(av);
   $("#peer-name").textContent = user.display_name;
   const typing = isTyping(state.peer);
-  $("#peer-status").textContent = typing ? "typing…" : lastSeenText(user);
+  // status chip: "online · 18 ms" uses the real round trip of our own connection
+  const ms = roundTrip();
+  const rtt = ms !== null ? ` · ${ms} ms` : "";
+  $("#peer-status").textContent = typing ? "typing…" : user.online ? `online${rtt}` : lastSeenText(user);
   $("#peer-status").classList.toggle("on", Boolean(user.online) || typing);
   $("#peer-status").classList.toggle("typing", typing);
+  $("#peer-mode").textContent = state.transport ? MODE_CHIP[state.transport.name] : "";
+  $("#peer-mode").hidden = !state.transport || state.status !== "online";
 
   const lock = $("#lock-btn");
   const hasSecret = Boolean(state.store.secrets[state.peer]);
   lock.classList.toggle("on", hasSecret && e2ee.available);
   lock.disabled = !e2ee.available;
   lock.title = !e2ee.available ? "Secret chats need a secure connection" : hasSecret ? "Secret chat is on" : "Start a secret chat";
+  lock.setAttribute("aria-label", lock.title);
   lock.replaceChildren(icon(hasSecret ? "lock" : "unlock"),
-    el("span", { text: hasSecret && e2ee.available ? "Secret chat" : "" }));
+    hasSecret && e2ee.available ? el("span", { text: lockCode(state.peer) }) : "");
+  $("#peer-secret").hidden = !(hasSecret && e2ee.available);
+  // This chat's own wallpaper, or the one from Settings (behind the chat and its profile).
+  const wallpaper = settings.chatWallpapers[state.peer] || settings.wallpaper;
+  applyWallpaper($("#convo"), wallpaper);
+  applyWallpaper($("#profile"), wallpaper);
+  if ($("#profile").open) renderProfile();
+}
+
+/** Our real round trip in ms: the last heartbeat, else the last ACK in this chat. */
+function roundTrip() {
+  if (state.status !== "online") return null;
+  if (state.rtt !== null) return Math.round(state.rtt);
+  const acked = state.store.conversation(state.me.username, state.peer).filter((m) => m.ackMs != null);
+  return acked.length ? acked[acked.length - 1].ackMs : null;
+}
+
+// A short chat (keyboard open, small phone): hide the big name, keep the bar.
+new ResizeObserver(([entry]) => {
+  $("#convo").classList.toggle("compact", entry.contentRect.height < 600);
+}).observe($("#convo"));
+
+// ---------------------------------------------------------------- profile ---
+
+/** The other person's page: only facts the app really has. */
+function renderProfile() {
+  const peer = state.peer;
+  if (!peer) return;
+  const user = state.users.get(peer) || { username: peer, display_name: peer };
+  const first = user.display_name.split(" ")[0];
+  const messages = state.store.conversation(state.me.username, peer);
+  const firstAt = messages.length ? messages[0].serverTs || messages[0].sentAt : null;
+  const hasSecret = Boolean(state.store.secrets[peer]);
+
+  $("#pf-mono").textContent = initials(user.display_name);
+  $("#pf-name").textContent = user.display_name;
+  $("#pf-avatar").replaceChildren(avatar(user));
+  $("#pf-status").textContent = user.online ? "online now" : lastSeenText(user);
+  $("#pf-status").classList.toggle("on", Boolean(user.online));
+  $("#pf-handle").textContent = `@${user.username}` + (firstAt
+    ? ` · first message ${new Date(firstAt).toLocaleDateString([], { day: "numeric", month: "short" })}` : " · no messages yet");
+  const stats = [
+    [String(messages.length), "Messages"],
+    [roundTrip() !== null ? `${roundTrip()} ms` : "-", "Round trip"],
+    [state.transport ? (state.transport.name === "ws" ? "HSP" : "HTTP") : "-", "Protocol"],
+    [hasSecret && e2ee.available ? "On" : "Off", "Encrypted"],
+  ];
+  $("#pf-stats").replaceChildren(...stats.map(([value, label]) => el("div", {}, el("dt", { text: label }), el("dd", { text: value }))));
+
+  const code = $("#pf-code");
+  const button = $("#pf-secret");
+  button.disabled = !e2ee.available;
+  if (!e2ee.available) {
+    $("#pf-claim").textContent = "Secret chats need a secure connection.";
+    $("#pf-note").textContent = "Open Handshake over https:// to use end-to-end encryption.";
+    code.hidden = true;
+    button.textContent = "Secret chat unavailable";
+  } else if (hasSecret) {
+    $("#pf-claim").textContent = "Only you two can read this chat.";
+    $("#pf-note").textContent = `Compare this code with the one on ${first}'s phone. If they match, nobody is in the middle.`;
+    code.hidden = false;
+    code.replaceChildren(...lockCode(peer).split(" ").map((part) => el("span", { text: part })));
+    button.textContent = "Change chat password";
+  } else {
+    $("#pf-claim").textContent = "This chat is not secret yet.";
+    $("#pf-note").textContent = `The server can read these messages. Agree on a chat password with ${first} in person to encrypt them end to end.`;
+    code.hidden = true;
+    button.textContent = "Turn on secret chat";
+  }
+
+  const own = settings.chatWallpapers[peer];
+  $("#pf-walls").replaceChildren(wallpaperPicker(own || "default", (id) => {
+    const all = { ...settings.chatWallpapers };
+    if (id === "default") delete all[peer];
+    else all[peer] = id;
+    settings.chatWallpapers = all;
+    renderPeerHeader(); // also redraws this page
+  }, { id: "default", name: "Default", note: "use the wallpaper chosen in Settings" }));
+}
+
+function openProfile() {
+  renderProfile();
+  $("#profile").scrollTop = 0;
+  $("#profile").showModal();
+}
+$("#peer-tab").addEventListener("click", openProfile);
+$("#peer-tab").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openProfile(); }
+});
+$("#pf-secret").addEventListener("click", () => { $("#profile").close(); $("#lock-btn").click(); });
+// the big initials lean with the pointer (3D, transform only)
+$("#profile").addEventListener("pointermove", (e) => {
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  const r = $("#profile").getBoundingClientRect();
+  const x = (e.clientX - r.left) / r.width - 0.5;
+  const y = (e.clientY - r.top) / r.height - 0.5;
+  $("#pf-mono").style.transform = `perspective(700px) rotateY(${x * 14}deg) rotateX(${-y * 10}deg) translateZ(0)`;
+});
+
+/** The safety code for the lock badge. Computing it is async, so draw again when it is ready. */
+function lockCode(peer) {
+  const secret = state.store.secrets[peer];
+  const cacheKey = `${peer}|${secret}`;
+  if (state.codes.has(cacheKey)) return state.codes.get(cacheKey);
+  e2ee.safetyCode(secret, state.me.username, peer).then((code) => {
+    state.codes.set(cacheKey, code);
+    if (state.peer === peer) renderPeerHeader();
+  });
+  return "---- ---- ----";
+}
+
+/*
+ * Every line of the open chat (message, day, divider) keeps its own element
+ * between renders. Rebuilding the list each time would restart animations,
+ * close a turned-over packet and make long chats slow to update.
+ */
+const rows = new Map(); // key -> element
+
+/** The element for this key; make() builds it only the first time. */
+function keep(key, make) {
+  if (!rows.has(key)) rows.set(key, make());
+  return rows.get(key);
+}
+
+/** Make the box show exactly these elements in this order, touching only what changed. */
+function showRows(box, nodes) {
+  const wanted = new Set(nodes);
+  for (const [key, node] of rows) if (!wanted.has(node)) rows.delete(key);
+  for (const child of [...box.children]) if (!wanted.has(child)) child.remove();
+  nodes.forEach((node, i) => {
+    if (box.children[i] !== node) box.insertBefore(node, box.children[i] || null);
+  });
 }
 
 function renderConversation() {
@@ -689,36 +1074,37 @@ function renderConversation() {
   let prev = null;
   if (!messages.length) {
     if (state.syncing && state.status !== "offline") {
-      nodes.push(...skeletonBubbles());   // history may still be on its way
+      nodes.push(...skeletonBubbles().map((bubble, i) => keep(`skeleton ${i}`, () => bubble))); // history may still be on its way
     } else {
       const name = (state.users.get(state.peer)?.display_name || state.peer).split(" ")[0];
-      nodes.push(el("div", { class: "convo-empty" },
+      nodes.push(keep("empty", () => el("div", { class: "convo-empty" },
         icon("chat", "icon big"),
-        el("p", { text: `No messages yet. Say hi to ${name}!` })));
+        el("p", { text: `No messages yet. Say hi to ${name}!` }))));
     }
   }
   for (const m of messages) {
     const stamp = m.serverTs || m.sentAt;
     const day = dayLabel(stamp);
     if (day !== lastDay) {
-      nodes.push(el("div", { class: "day", text: day }));
+      nodes.push(keep(`day ${day}`, () => el("div", { class: "day", text: day })));
       lastDay = day;
       prev = null;
     }
     if (!divider && state.unreadMarker !== null && m.from !== me && m.id > state.unreadMarker) {
       const count = messages.filter((x) => x.from !== me && x.id > state.unreadMarker).length;
-      divider = el("div", { class: "unread-divider" }, el("span", { text: `${count} unread message${count === 1 ? "" : "s"}` }));
+      divider = keep("unread", () => el("div", { class: "unread-divider" }, el("span")));
+      $("span", divider).textContent = `${count} unread message${count === 1 ? "" : "s"}`;
       nodes.push(divider);
       prev = null;
     }
     const grouped = prev && prev.from === m.from && stamp - (prev.serverTs || prev.sentAt) < 180000;
-    nodes.push(messageNode(m, m.from === me, grouped));
+    nodes.push(messageRow(m, m.from === me, Boolean(grouped)));
     prev = m;
   }
   if (isTyping(state.peer)) {
-    nodes.push(el("div", { class: "msg theirs typing-bubble" }, el("div", { class: "bubble" }, el("span"), el("span"), el("span"))));
+    nodes.push(keep("typing", () => el("div", { class: "msg theirs typing-bubble" }, el("div", { class: "bubble" }, el("span"), el("span"), el("span")))));
   }
-  box.replaceChildren(...nodes);
+  showRows(box, nodes);
   if (state.firstPaint) {
     // Opening a chat: jump to the first unread message, otherwise to the end.
     requestAnimationFrame(() => (divider ? divider.scrollIntoView({ block: "center" }) : box.scrollTo({ top: box.scrollHeight })));
@@ -731,34 +1117,97 @@ function renderConversation() {
   markActiveChatRead();
 }
 
-function messageNode(m, mine, grouped) {
+/** The row of one message: created once, then updated only where something changed. */
+function messageRow(m, mine, grouped) {
   const key = messageKey(m);
+  const row = keep(key, () => {
+    const node = el("div", { class: `msg ${mine ? "mine" : "theirs"}`, dataset: { key } },
+      // Tap a message: menu with Copy / Message info / Cancel sending.
+      el("div", { class: "bubble", onclick: () => openMessageMenu(state.store.get(key), node.view.text) },
+        el("div", { class: "text", dir: "auto" }), // dir=auto: Arabic is laid out right to left
+        el("div", { class: "meta" })));
+    const isNew = !state.shown.has(key) && !state.firstPaint;
+    if (isNew) node.classList.add(mine ? "tx" : "rx");
+    return node;
+  });
+  state.shown.add(key);
+  updateRow(row, messageView(m, mine, grouped));
+  return row;
+}
+
+/** Everything about a message that is visible on screen, as plain values. */
+function messageView(m, mine, grouped) {
+  if (m.deleted) {
+    return { text: mine ? "You deleted this message" : "This message was deleted", deleted: true, locked: false,
+      grouped, encrypted: false, time: formatTime(m.serverTs || m.sentAt), status: null, sends: 0, error: null };
+  }
   let text = m.body;
-  let textClass = "text";
+  let locked = false;
   if (m.encrypted) {
-    const plain = state.plain.get(key);
+    const plain = state.plain.get(messageKey(m));
     if (typeof plain === "string") text = plain;
-    else if (plain === null) { text = "🔒 Can't open this message: your chat passwords don't match"; textClass += " locked"; }
-    else { text = state.store.secrets[state.peer] ? "Opening…" : "🔒 Secret message. Tap the lock above and enter your chat password."; textClass += " locked"; }
+    else {
+      locked = true;
+      if (plain === null) text = "Can't open this message: your chat passwords don't match";
+      else text = state.store.secrets[state.peer] ? "Opening…" : "Secret message. Tap the lock above and enter your chat password.";
+    }
+  }
+  return {
+    text, locked, grouped,
+    encrypted: Boolean(m.encrypted),
+    time: formatTime(m.serverTs || m.sentAt),
+    status: mine ? deliveryState(m) : null,
+    sends: mine ? state.sends.get(m.clientMsgId) || 0 : 0,
+    error: m.status === "failed" ? m.error || "rejected by the server" : null,
+  };
+}
+
+function updateRow(row, view) {
+  const old = row.view;
+  if (old && JSON.stringify(old) === JSON.stringify(view)) return; // nothing changed
+  row.view = view;
+
+  row.classList.toggle("grouped", view.grouped);
+  row.classList.toggle("failed", Boolean(view.error));
+  row.classList.toggle("deleted", Boolean(view.deleted));
+
+  const textEl = $(".text", row);
+  if ((!old || old.text !== view.text) && !textEl.dataset.busy) { // busy = ciphertext effect is running
+    textEl.classList.toggle("locked", view.locked);
+    const mark = view.deleted ? icon("ban", "icon tiny inline") : view.locked ? icon("lock", "icon tiny inline") : null;
+    textEl.replaceChildren(...(mark ? [mark] : []), view.text);
   }
 
-  const status = mine ? statusIcon(m) : null;
+  const justChanged = old && old.status !== view.status;
+  $(".meta", row).replaceChildren(...[
+    view.sends > 1 ? el("span", { class: "resent", text: view.sends > 2 ? `sent again ×${view.sends - 1}` : "sent again" }) : null,
+    view.encrypted ? icon("lock", "icon tiny") : null,
+    el("span", { text: view.time }),
+    view.status ? statusIcon(view.status, justChanged) : null,
+  ].filter(Boolean));
 
-  // Tap a message: menu with Copy / Message info / Cancel sending.
-  const locked = textClass.includes("locked");
-  const bubble = el("div", { class: "bubble", onclick: () => openMessageMenu(m, text) },
-    el("div", { class: textClass }, locked ? icon("lock", "icon tiny inline") : null, text),
-    el("div", { class: "meta" },
-      m.encrypted ? icon("lock", "icon tiny") : null,
-      el("span", { text: formatTime(m.serverTs || m.sentAt) }),
-      status));
+  $(".msg-error", row)?.remove();
+  if (view.error) {
+    row.append(el("div", { class: "msg-error", role: "alert" },
+      icon("alert", "icon"),
+      el("span", { text: `Not sent: ${view.error}` }),
+      el("button", { type: "button", class: "retry", text: "Try again", onclick: () => retryMessage(row.dataset.key) })));
+  }
+}
 
-  const isNew = !state.shown.has(key) && !state.firstPaint;
-  state.shown.add(key);
-
-  return el("div", { class: `msg ${mine ? "mine" : "theirs"} ${grouped ? "grouped" : ""} ${m.encrypted ? "enc" : ""} ${m.status === "pending" ? "is-pending" : ""} ${isNew ? "enter" : ""}` },
-    bubble,
-    m.status === "failed" ? el("div", { class: "msg-error" }, icon("alert", "icon tiny"), `Not sent: ${m.error || "rejected by the server"}`) : null);
+/**
+ * "Try again" on a message the server refused: it goes back into the outbox
+ * with the SAME msg-id. The server never stored it, so this is not a duplicate.
+ * (If the reason still holds, e.g. "too long", the server refuses it again.)
+ */
+function retryMessage(key) {
+  const m = state.store.get(key);
+  if (!m || m.status !== "failed") return;
+  state.store.upsert({ ...m, status: "pending", error: null });
+  state.store.addToOutbox(m);
+  state.sends.delete(m.clientMsgId);
+  render();
+  flushOutbox();
 }
 
 // ------------------------------------------------------------ skeletons ---
@@ -795,7 +1244,7 @@ async function decryptVisible(messages) {
   const peer = state.peer;
   const secret = state.store.secrets[peer];
   if (!secret) return;
-  const todo = messages.filter((m) => m.encrypted && !state.plain.has(messageKey(m)));
+  const todo = messages.filter((m) => m.encrypted && !m.deleted && !state.plain.has(messageKey(m)));
   if (!todo.length) return;
   decrypting = true;
   try {
@@ -842,13 +1291,35 @@ $("#jump").addEventListener("click", () => {
 
 // --------------------------------------------------------- message menu ---
 
+/** Long-press or right-click a bubble: it turns over and shows its raw frames. */
+const inspector = new Inspector({
+  box: $("#messages"),
+  getMessage: (key) => state.store.get(key),
+  getMode: () => state.transport.name,
+  getMe: () => state.me.username,
+});
+
 let menuMessage = null;
 
-function openMessageMenu(m, shownText) {
+function openMessageMenu(m, shownText, only = null) {
+  closeSwipe(false);
   menuMessage = { m, text: shownText };
   const mine = m.from === state.me.username;
-  $("#menu-preview").replaceChildren(el("div", { class: `bubble ${mine ? "mine" : ""}`, text: shownText }));
-  $('#msg-menu [data-action="cancel"]').hidden = !(mine && m.status === "pending");
+  const cancellable = mine && state.store.canCancel(m.clientMsgId);
+  $("#menu-preview").replaceChildren(el("div", { class: `bubble ${mine ? "mine" : ""}`, dir: "auto", text: shownText }));
+  const show = {
+    copy: !m.deleted,
+    info: !m.deleted,
+    cancel: cancellable,
+    // Delete for me: any message (a not-yet-sent one uses "Don't send" instead).
+    "delete-me": !cancellable,
+    // Delete for everyone: only my own messages the server has stored (they have an id).
+    "delete-all": mine && Boolean(m.id) && !m.deleted && m.status !== "failed",
+  };
+  for (const [action, visible] of Object.entries(show)) {
+    $(`#msg-menu [data-action="${action}"]`).hidden = !visible || (only !== null && !only.includes(action));
+  }
+  $('#msg-menu [data-action="packet"]').hidden = only !== null;
   $("#msg-menu").showModal();
 }
 
@@ -866,12 +1337,55 @@ $("#msg-menu").addEventListener("click", async (e) => {
     }
   } else if (action === "info") {
     showMessageInfo(m);
+  } else if (action === "packet") {
+    inspector.openKey(messageKey(m));
   } else if (action === "cancel") {
+    // The connection may have come back while the menu was open.
+    if (!state.store.canCancel(m.clientMsgId)) {
+      toast("Too late, it is already on its way");
+      return;
+    }
+    state.transport.cancel(m.clientMsgId);
     state.store.removeFromOutbox(m.clientMsgId);
     state.store.remove(messageKey(m));
     toast("Message won't be sent");
     render();
+  } else if (action === "delete-me") {
+    // Only this phone: the message stays on the server and on the other phone.
+    if (m.status === "failed") state.store.removeFromOutbox(m.clientMsgId);
+    state.store.hide(messageKey(m));
+    toast("Deleted for you");
+    render();
+  } else if (action === "delete-all") {
+    state.deleting.add(messageKey(m));
+    if (!state.transport.deleteForEveryone(m)) {
+      state.deleting.delete(messageKey(m));
+      toast("No connection. Try again when you're back online.");
+    }
   }
+});
+
+// ---------------------------------------------- swipe a message: info / delete / more
+
+const messageSwipe = swipeable($("#messages"), {
+  find(target) {
+    const row = target.closest(".msg[data-key]");
+    if (!row || row.classList.contains("inspecting") || !target.closest(".bubble")) return null;
+    const m = state.store.get(row.dataset.key);
+    if (!m) return null;
+    const mine = m.from === state.me.username;
+    const text = row.view?.text ?? m.body;
+    row.querySelector(":scope > .swipe-actions")?.remove();
+    const action = (cls, name, label, run) => el("button", { type: "button", class: cls, "aria-label": label, title: label,
+      onclick: () => { closeSwipe(false); run(); } }, icon(name));
+    const actions = el("div", { class: "swipe-actions", inert: true },
+      m.deleted ? null : action("info", "info", "Message info", () => showMessageInfo(m)),
+      action("delete", "trash", "Delete", () => openMessageMenu(m, text, ["delete-me", "delete-all", "cancel"])),
+      action("more", "more", "More", () => openMessageMenu(m, text)));
+    row.append(actions);
+    // My bubbles (right side) slide left; theirs (left side) slide right: towards the empty side.
+    return { row, mover: row, actions, dir: mine ? -1 : 1, width: actions.offsetWidth + 12 };
+  },
 });
 
 /** The "Message info" sheet: the life of one message, step by step. */
@@ -945,7 +1459,7 @@ $("#search").addEventListener("input", renderChatList);
 
 // ============================================================== settings ===
 
-const HUES = [null, 0, 30, 140, 190, 220, 260, 300, 330]; // null = automatic colour
+const AVATAR_CHOICES = [null, ...AVATAR_STYLES]; // null = automatic
 let draftHue;
 
 function renderSettings() {
@@ -953,13 +1467,12 @@ function renderSettings() {
   if (draftHue === undefined) draftHue = state.me.avatar_hue ?? null;
   $("#profile-avatar").replaceChildren(avatar({ ...state.me, avatar_hue: draftHue, display_name: $("#profile-name").value || state.me.display_name }, "large"));
   $("#profile-username").textContent = `@${state.me.username}`;
-  $("#hue-swatches").replaceChildren(...HUES.map((hue) => el("button", {
+  $("#hue-swatches").replaceChildren(...AVATAR_CHOICES.map((hue, i) => el("button", {
     type: "button",
-    class: `swatch ${hue === null ? "auto" : ""} ${hue === draftHue ? "active" : ""}`,
-    style: hue === null ? "" : `--hue:${hue}`,
-    "aria-label": hue === null ? "Automatic colour" : `Colour ${hue}`,
+    class: `swatch ${hue === draftHue ? "active" : ""}`,
+    "aria-label": hue === null ? "Automatic avatar style" : `Avatar style ${i}`,
     onclick: () => { draftHue = hue; renderSettings(); updateSaveButton(); },
-  })));
+  }, avatar({ ...state.me, avatar_hue: hue }))));
 
   // connection
   document.querySelectorAll(".proto").forEach((b) => b.classList.toggle("active", b.dataset.proto === state.transport.name));
@@ -975,10 +1488,15 @@ function renderSettings() {
   document.querySelectorAll("[data-pref]").forEach((input) => { input.checked = Boolean(settings[input.dataset.pref]); });
   document.querySelectorAll("[data-size]").forEach((b) => b.classList.toggle("active", b.dataset.size === settings.textSize));
   document.querySelectorAll("[data-theme-choice]").forEach((b) => b.classList.toggle("active", b.dataset.themeChoice === settings.theme));
-  document.querySelectorAll("[data-accent-choice]").forEach((b) => b.classList.toggle("active", b.dataset.accentChoice === settings.accent));
+  $("#wp-settings").replaceChildren(wallpaperPicker(settings.wallpaper, (id) => {
+    settings.wallpaper = id;
+    renderSettings();
+    if (state.peer) renderPeerHeader();
+  }));
+  $("#intro-toggle").checked = !skipIntro();
 
   // install hint: iPhone/iPad in Safari, not already installed
-  const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const ios = IS_IOS;
   const standalone = navigator.standalone || matchMedia("(display-mode: standalone)").matches;
   $("#install-section").hidden = !ios || standalone;
 
@@ -1009,8 +1527,20 @@ function updateSaveButton() {
   $("#profile-save").disabled = !changed || !name;
 }
 
-$("#open-settings").addEventListener("click", openSettings);
 $("#me-button").addEventListener("click", openSettings);
+
+// ---------------------------------------------------------------- monitor ---
+
+/** The dashboard in a frame over the chat: this page (and its connection) stays open. */
+function openMonitor() {
+  if ($("#settings").open) $("#settings").close();
+  $("#monitor-frame").src = "/dashboard";
+  $("#monitor").showModal();
+}
+$("#open-monitor").addEventListener("click", openMonitor);
+$("#settings-monitor").addEventListener("click", (e) => { e.preventDefault(); openMonitor(); });
+// Closed: unload the dashboard, so its live streams stop too.
+$("#monitor").addEventListener("close", () => { $("#monitor-frame").src = "about:blank"; });
 $("#conn").addEventListener("click", openSettings);
 $("#profile-name").addEventListener("input", () => { updateSaveButton(); renderSettings(); });
 
@@ -1041,12 +1571,16 @@ document.querySelectorAll("[data-size]").forEach((button) =>
     renderSettings();
   }));
 
-document.querySelectorAll("[data-accent-choice]").forEach((button) =>
-  button.addEventListener("click", () => {
-    settings.accent = button.dataset.accentChoice;
-    applyAppearance();
-    renderSettings();
-  }));
+// "Skip intro" on the landing page is remembered here (plain localStorage, see extras/landing.js).
+function skipIntro() {
+  try { return localStorage.getItem("hs:skipIntro") === "1"; } catch { return false; }
+}
+$("#intro-toggle").addEventListener("change", (e) => {
+  try {
+    if (e.target.checked) localStorage.removeItem("hs:skipIntro");
+    else localStorage.setItem("hs:skipIntro", "1");
+  } catch { /* storage blocked: nothing to remember */ }
+});
 
 $("#clear-cache").addEventListener("click", () => {
   // Proof that the server is the source of truth: wipe the local copy and
@@ -1089,15 +1623,16 @@ document.querySelectorAll("[data-theme-choice]").forEach((button) =>
     renderSettings();
   }));
 
-/** Theme, accent colour and text size are attributes on <html>; style.css does the rest. */
+/** Theme and text size are attributes on <html>; tokens.css and style.css do the rest. */
 function applyAppearance() {
   const root = document.documentElement;
   if (settings.theme === "auto") delete root.dataset.theme;
   else root.dataset.theme = settings.theme;
-  if (!["teal", "blue", "purple", "coral"].includes(settings.accent)) settings.accent = "teal"; // old v1.1 values
-  root.dataset.accent = settings.accent;
   root.dataset.textSize = settings.textSize;
+  // The phone's status bar gets the colour of the page.
+  $('meta[name="theme-color"]').content = getComputedStyle(root).getPropertyValue("--bg").trim();
 }
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", applyAppearance);
 
 $("#ping-run").addEventListener("click", async () => {
   const button = $("#ping-run");
@@ -1135,6 +1670,7 @@ $("#ping-run").addEventListener("click", async () => {
 $("#logout").addEventListener("click", async () => {
   state.transport.stop();
   try { await api.logout(); } catch { /* ignore */ }
+  rememberSession(false);
   state.store.clear();
   location.reload();
 });

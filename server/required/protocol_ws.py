@@ -11,10 +11,13 @@ Conversation rules (like SMTP's greeting, then commands):
     HELLO  (last-id: N)          ---->
                                  <----     WELCOME
                                  <----     MSG ... MSG   (everything after id N)
+                                 <----     DELETED ...   (cached messages <= N deleted since)
                                  <----     SYNCED (count, last-id)
     SEND   (msg-id, to, enc)     ---->
                                  <----     ACK   (msg-id, id, duplicate)
                                  <----     MSG   (live messages, any time)
+    DELETE (id)                  ---->     "delete my message N for everyone"
+                                 <----     DELETED (id, msg-id, from, to) to BOTH people
                                  <----     PRESENCE (user, online/offline, last-seen)
     RECEIPT (to, type, up-to)    ---->     "I received/read your messages up to id N"
                                  <----     RECEIPT (from, delivered, read)
@@ -47,7 +50,7 @@ HELLO_TIMEOUT_S = 10
 # ------------------------------------------------- event -> HSP frame ---
 
 def message_frame(m: dict) -> str:
-    return hsp.encode("MSG", {
+    headers = {
         "id": m["id"],
         "from": m["from"],
         "to": m["to"],
@@ -56,7 +59,10 @@ def message_frame(m: dict) -> str:
         "via": m["protocol"],
         "sent-at": m["sent_at"] if m["sent_at"] is not None else "",
         "server-ts": m["server_ts"],
-    }, m["body"])
+    }
+    if m.get("deleted"):
+        headers["deleted"] = "yes"   # deleted for everyone: the body is empty
+    return hsp.encode("MSG", headers, m["body"])
 
 
 def event_frame(event: dict) -> str:
@@ -76,6 +82,10 @@ def event_frame(event: dict) -> str:
             "hue": "" if event["avatar_hue"] is None else event["avatar_hue"],
             "last-seen": "" if event["last_seen"] is None else round(event["last_seen"]),
         })
+    if kind == "deleted":
+        return hsp.encode("DELETED", {"id": event["id"], "msg-id": event["client_msg_id"],
+                                      "from": event["from"], "to": event["to"],
+                                      "deleted-at": round(event["deleted_at"])})
     if kind == "receipt":
         return hsp.encode("RECEIPT", {"from": event["from"], "delivered": event["delivered_up_to"],
                                       "read": event["read_up_to"]})
@@ -113,6 +123,9 @@ async def writer_loop(ws: WebSocket, conn: Connection, last_id: int) -> None:
         for m in backlog:
             await send(message_frame(m))
         conn.messages_out += len(backlog)
+        # Messages the phone already has (id <= last-id) may have been deleted since.
+        for event in database.deleted_up_to(conn.user_id, last_id):
+            await send(event_frame(event))
         synced_up_to = backlog[-1]["id"] if backlog else 0
         await send(hsp.encode("SYNCED", {"count": len(backlog), "last-id": synced_up_to or last_id}))
 
@@ -171,6 +184,13 @@ def handle_frame(conn: Connection, user: dict, text: str) -> bool:
             return True
         conn.push({"type": "ack", "client_msg_id": msg_id, "id": message["id"],
                    "server_ts": message["server_ts"], "duplicate": duplicate})
+
+    elif command == "DELETE":
+        try:
+            messaging.delete_message(user, headers.get("id"))
+        except messaging.MessageError as exc:
+            metrics.errors += 1
+            conn.push(error_event(exc.code, exc.reason))
 
     elif command == "RECEIPT":
         try:

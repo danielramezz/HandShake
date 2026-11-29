@@ -74,7 +74,40 @@ def send_message(sender: dict, to_username: str, client_msg_id: str, body: str,
     metrics.record_message(protocol, elapsed_ms, duplicate)
     if duplicate:
         metrics.log(f"duplicate #{message['id']} from {sender['username']} ignored (retransmission)")
+    # For the dashboard's moving packets: who, how, how big. Never the body.
+    metrics.packet("duplicate" if duplicate else "message", sender["username"], recipient["username"],
+                   protocol, message["id"], len(body.encode("utf-8")))
     return message, duplicate
+
+
+# ------------------------------------------------------- delete for everyone ---
+
+def delete_message(user: dict, message_id) -> dict:
+    """
+    "Delete for everyone": the sender takes back one of their own messages.
+    The text is wiped from the database; both people's open connections are told,
+    so the bubble becomes "This message was deleted" on every phone.
+    Deleting twice is harmless (idempotent): the same event is sent again.
+    ("Delete for me" never reaches the server: it only hides the message on that phone.)
+    """
+    try:
+        message_id = int(message_id)
+    except (TypeError, ValueError):
+        raise MessageError(400, "id must be a message id")
+    owner = database.get_message_owner(message_id)
+    # 404 also for other people's messages: do not reveal which ids exist.
+    if owner is None or owner["sender_id"] != user["id"]:
+        raise MessageError(404, "no such message of yours")
+    first_time = owner["deleted_at"] is None
+    deleted_at = database.delete_message(message_id)
+    recipient = database.get_user_by_id(owner["recipient_id"])
+    event = {"type": "deleted", "id": message_id, "client_msg_id": owner["client_msg_id"], "from": user["username"],
+             "to": recipient["username"], "deleted_at": deleted_at}
+    hub.push_to_user(recipient["id"], event)
+    hub.push_to_user(user["id"], event)       # my other phones (and the confirmation for this one)
+    if first_time:
+        metrics.log(f"{user['username']} deleted message #{message_id} for everyone")
+    return event
 
 
 # ------------------------------------------------------- receipts + typing ---
@@ -104,6 +137,7 @@ def send_receipt(reader: dict, to_username: str, kind: str, up_to) -> dict | Non
     new_state = database.update_receipt(reader["id"], sender["id"], kind, up_to)
     if new_state:
         hub.push_to_user(sender["id"], {"type": "receipt", "from": reader["username"], **new_state})
+        metrics.packet("receipt", reader["username"], sender["username"], None, up_to, 0)
     return new_state
 
 

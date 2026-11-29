@@ -27,9 +27,9 @@ VERSION = "HSP/1.0"
 CRLF = "\r\n"
 
 # Commands a client may send to the server.
-CLIENT_COMMANDS = {"HELLO", "SEND", "RECEIPT", "TYPING", "PING", "BYE"}
+CLIENT_COMMANDS = {"HELLO", "SEND", "DELETE", "RECEIPT", "TYPING", "PING", "BYE"}
 # Commands the server may send to a client.
-SERVER_COMMANDS = {"WELCOME", "MSG", "ACK", "SYNCED", "PRESENCE", "RECEIPT", "TYPING", "PONG", "ERROR"}
+SERVER_COMMANDS = {"WELCOME", "MSG", "ACK", "SYNCED", "DELETED", "PRESENCE", "RECEIPT", "TYPING", "PONG", "ERROR"}
 COMMANDS = CLIENT_COMMANDS | SERVER_COMMANDS
 
 MAX_FRAME_BYTES = 64 * 1024  # reject anything bigger (protects the server)

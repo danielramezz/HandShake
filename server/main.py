@@ -5,7 +5,8 @@ Handshake server entry point.
     python -m server.main --http      # plain HTTP (debugging only: no E2EE on phones)
 
 One process serves everything on one port:
-    /            the web client (static files from ui/)
+    /            the landing page (ui/index.html)
+    /app         the chat app (ui/app.html)
     /dashboard   live server metrics
     /api/...     REST endpoints: login, Protocol 2 (HTTP + SSE), metrics
     /ws          Protocol 1 (HSP over WebSocket)
@@ -45,9 +46,31 @@ app.include_router(protocol_ws.router)
 app.include_router(metrics_router)
 
 
+# Browsers may keep a saved copy of a file and use it WITHOUT asking (they guess how long it
+# stays fresh). Then phones show an old app after an update. "no-cache" means: you may keep
+# a copy, but ask first. The question is a conditional GET (If-None-Match / If-Modified-Since)
+# and the answer is a tiny "304 Not Modified" when nothing changed (Lecture 2, web caching).
+REVALIDATE = {"Cache-Control": "no-cache"}
+
+
+class RevalidatedStaticFiles(StaticFiles):
+    """The normal static file server, plus the Cache-Control header above."""
+
+    def file_response(self, *args, **kwargs):
+        response = super().file_response(*args, **kwargs)
+        response.headers.update(REVALIDATE)
+        return response
+
+
 @app.get("/dashboard")
 async def dashboard():
-    return FileResponse(config.CLIENT_DIR / "dashboard.html")
+    return FileResponse(config.CLIENT_DIR / "dashboard.html", headers=REVALIDATE)
+
+
+@app.get("/app")
+async def chat_app():
+    """The chat itself. "/" is the landing page; one tap on its Handshake icon leads here."""
+    return FileResponse(config.CLIENT_DIR / "app.html", headers=REVALIDATE)
 
 
 @app.get("/api/join")
@@ -84,7 +107,7 @@ mimetypes.add_type("application/manifest+json", ".webmanifest")
 # Static files last, so they never shadow the API routes above.
 # StaticFiles answers conditional GETs (If-None-Match / If-Modified-Since)
 # with "304 Not Modified", the browser caching from Lecture 2.
-app.mount("/", StaticFiles(directory=config.CLIENT_DIR, html=True), name="client")
+app.mount("/", RevalidatedStaticFiles(directory=config.CLIENT_DIR, html=True), name="client")
 
 
 def main() -> None:

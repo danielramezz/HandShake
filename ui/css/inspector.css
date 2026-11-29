@@ -1,0 +1,28 @@
+/* Packet inspector (extras/inspector.js): a message bubble turned over in 3D.
+   The 3D context exists only for the ONE open card, so scrolling stays cheap. */
+
+.msg.inspecting { max-width: 100%; width: 100%; align-items: stretch; perspective: 1000px; }
+.flip-card { display: grid; transform-style: preserve-3d; transition: transform .42s var(--ease-in-out); }
+.flip-card > * { grid-area: 1 / 1; min-width: 0; -webkit-backface-visibility: hidden; backface-visibility: hidden; }
+.flip-card > .bubble { align-self: start; justify-self: start; }
+.msg.mine .flip-card > .bubble { justify-self: end; }
+.flip-card.turned { transform: rotateY(180deg); }
+.flip-back {
+  transform: rotateY(180deg); padding: 14px; border: 1px solid var(--gold-rule); border-radius: var(--r-md);
+  background: var(--bg); color: var(--text); display: grid; gap: 12px; max-height: 62vh; overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* one frame: solid line = HSP, dashed line = HTTP (same code as everywhere) */
+.wire-frame { padding-left: 10px; border-left: 3px solid var(--hsp); }
+.wire-frame.http { border-left: 3px dashed var(--http); }
+.wire-frame header { display: grid; gap: 1px; margin-bottom: 8px; }
+.wire-frame header strong { font: 700 var(--t-sm) var(--mono); }
+.wire-frame header small { font: 400 var(--t-xs) var(--mono); color: var(--muted); }
+.wire-frame .rebuilt { justify-self: start; padding: 1px 6px; border-radius: var(--r-xs); background: var(--text); color: var(--bg); }
+.wire-frame pre { margin: 0; font: 400 var(--t-xs)/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; -webkit-user-select: text; user-select: text; }
+.wire-frame pre span { color: var(--muted); }          /* header names */
+.wire-frame pre i { color: var(--gold); font-style: normal; }   /* \r\n */
+.wire-frame footer, .flip-note { font-size: var(--t-xs); color: var(--muted); }
+.wire-frame footer { margin-top: 8px; }
+.flip-back .btn { justify-self: start; position: sticky; bottom: 0; background: var(--bg); }   /* always reachable */
