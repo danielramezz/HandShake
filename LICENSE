@@ -1,0 +1,12 @@
+Copyright (c) 2026 Daniel Ramez. All rights reserved.
+
+This repository is published so that it can be read and evaluated. No license
+is granted. Without prior written permission from the copyright holder, you
+may not use, copy, modify, merge, publish, distribute, sublicense or sell this
+software or any part of it.
+
+Third-party files keep their own licenses:
+  - ui/vendor/fonts/  Chivo and Chivo Mono, SIL Open Font License 1.1
+                      (see OFL-chivo.txt and OFL-chivo-mono.txt)
+  - ui/vendor/three/  three.js, MIT License (see ui/vendor/three/LICENSE)
+  - Lucide icons      ISC License (see ui/img/LICENSE-lucide.txt)

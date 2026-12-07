@@ -35,7 +35,6 @@ Handshake is a messaging app built for a networks course. It runs on **your own 
 - [Deployment](#deployment)
 - [Testing and performance](#testing-and-performance)
 - [Known limits and roadmap](#known-limits-and-roadmap)
-- [Contributing](#contributing)
 - [License](#license)
 
 ## Features
@@ -370,7 +369,8 @@ handshake/
 ├── docs/                    # RUNNING.md, design-document.html, architecture SVGs + generator
 ├── Handshake-Design-Document.pdf
 ├── start.bat · start.sh · share.bat
-└── requirements.txt
+├── requirements.txt
+└── LICENSE                  # all rights reserved
 ```
 
 ## Deployment
@@ -409,10 +409,8 @@ B is slower because every send is a full request/response with headers and a coo
 
 Next steps: group chats, a real key exchange (for example ECDH) for secret chats, and batching database commits for higher throughput.
 
-## Contributing
-
-This is a four-person course project. Each member commits from their own account. Before pushing, run `python -m pytest` and try the change on a real phone. Keep the `required/` / `extras/` split, and keep comments explaining **why**, not only what. If the architecture changes, update `docs/diagrams/generate.py` and run it to redraw the picture at the top.
-
 ## License
 
-No license has been chosen yet (TODO). Until then, all rights are reserved by the authors.
+**All rights reserved.** © 2026 Daniel Ramez. The code is published here so it can be read and graded; it may not be used, copied, modified or redistributed without written permission. See [LICENSE](LICENSE).
+
+The third-party files in `ui/vendor/` (Chivo fonts: SIL Open Font License; three.js: MIT) and the Lucide icons (ISC, `ui/img/LICENSE-lucide.txt`) keep their own licenses.
