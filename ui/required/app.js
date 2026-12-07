@@ -567,9 +567,11 @@ function flushOutbox() {
 
 async function sendCurrentText() {
   const input = $("#input");
-  const text = input.value.trim();
+  // Sent exactly as typed (spaces, tabs, quotes, backslashes, several lines);
+  // only empty lines at the very start or end are dropped.
+  const text = input.value.replace(/^(?:[ \t]*\n)+|(?:\n[ \t]*)+$/g, "");
   const peer = state.peer;
-  if (!text || !peer) return;
+  if (!text.trim() || !peer) return;
   input.value = "";
   autosize();
   input.focus();
@@ -1558,9 +1560,16 @@ $("#profile-form").addEventListener("submit", async (e) => {
   }
 });
 
+/** The keyboard's return key: "send" when Enter sends, otherwise a normal new-line key. */
+function updateEnterKey() {
+  $("#input").enterKeyHint = settings.enterToSend ? "send" : "enter";
+}
+updateEnterKey();
+
 document.querySelectorAll("[data-pref]").forEach((input) =>
   input.addEventListener("change", () => {
     settings[input.dataset.pref] = input.checked;
+    if (input.dataset.pref === "enterToSend") updateEnterKey();
     if (input.dataset.pref === "readReceipts" && input.checked) scheduleReceipts();
   }));
 

@@ -21,3 +21,8 @@ PASSWORD_ITERATIONS = 200_000  # PBKDF2 rounds for password hashing
 
 MAX_BODY_CHARS = 24000       # longest body we accept (4000 typed chars, encrypted + base64)
 SSE_KEEPALIVE_SECONDS = 15   # comment line sent on idle SSE streams
+# Every phone sends a heartbeat (PING) every 5 s. A connection that sends nothing
+# for this long is treated as gone, e.g. a phone switched to airplane mode: it never
+# closes its TCP connection, it just goes silent. Then the server closes it and
+# the active-connection count drops within about 10 s.
+SILENT_TIMEOUT_SECONDS = 9

@@ -9,7 +9,7 @@
 
 import { api } from "./api.js";
 
-const HEARTBEAT_MS = 10000;
+const HEARTBEAT_MS = 5000;     // the server closes a stream that is silent for 9 s
 const RETRY_DELAY_MS = 1000; // pause before a failed message is sent again
 
 /** Answers that mean "this message is wrong": sending it again cannot help. */

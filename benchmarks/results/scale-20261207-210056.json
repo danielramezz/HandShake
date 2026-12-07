@@ -1,0 +1,43 @@
+{
+  "server": "https://127.0.0.1:9573",
+  "protocol": "ws",
+  "messages_per_client": 20,
+  "results": {
+    "2": {
+      "count": 40,
+      "mean_ms": 32.423,
+      "p50_ms": 34.115,
+      "p95_ms": 34.632,
+      "max_ms": 34.709,
+      "stdev_ms": 7.021,
+      "throughput_msg_per_s": 1102.1
+    },
+    "10": {
+      "count": 200,
+      "mean_ms": 152.364,
+      "p50_ms": 162.407,
+      "p95_ms": 164.813,
+      "max_ms": 165.133,
+      "stdev_ms": 32.62,
+      "throughput_msg_per_s": 1172.3
+    },
+    "25": {
+      "count": 500,
+      "mean_ms": 377.351,
+      "p50_ms": 408.782,
+      "p95_ms": 413.379,
+      "max_ms": 413.835,
+      "stdev_ms": 87.555,
+      "throughput_msg_per_s": 1166.6
+    },
+    "50": {
+      "count": 1000,
+      "mean_ms": 757.594,
+      "p50_ms": 818.484,
+      "p95_ms": 827.763,
+      "max_ms": 829.644,
+      "stdev_ms": 177.319,
+      "throughput_msg_per_s": 1157.3
+    }
+  }
+}

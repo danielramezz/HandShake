@@ -232,3 +232,35 @@ def test_offline_phone_learns_about_deletions_on_reconnect(phones):
             if command == "SYNCED":
                 break
     assert "DELETED" in seen and "MSG" not in seen      # told about the deletion, nothing re-sent
+
+
+# ----------------------------------------------- a silent phone is counted out ---
+
+def test_silent_websocket_is_closed_and_counted_out(phones, monkeypatch):
+    """Airplane mode: the phone goes silent without closing its socket. After
+    SILENT_TIMEOUT_SECONDS without any frame, the server closes the connection."""
+    import time
+    from starlette.websockets import WebSocketDisconnect
+    monkeypatch.setattr(config, "SILENT_TIMEOUT_SECONDS", 1)
+    alice, _ = phones
+    with alice.websocket_connect("/ws") as ws:
+        hello(ws)
+        assert alice.get("/api/metrics").json()["connections"]["total"] == 1
+        time.sleep(1.5)                               # say nothing at all
+        with pytest.raises(WebSocketDisconnect):
+            while True:
+                ws.receive_text()                     # the server has closed it
+    assert alice.get("/api/metrics").json()["connections"]["total"] == 0
+
+
+def test_heartbeat_keeps_a_websocket_open(phones, monkeypatch):
+    import time
+    monkeypatch.setattr(config, "SILENT_TIMEOUT_SECONDS", 1)
+    alice, _ = phones
+    with alice.websocket_connect("/ws") as ws:
+        hello(ws)
+        for i in range(4):                            # a PING every 0.5 s, for 2 s
+            time.sleep(0.5)
+            ws.send_text(hsp.encode("PING", {"t": i}))
+            receive_until(ws, "PONG")
+        assert alice.get("/api/metrics").json()["connections"]["total"] == 1

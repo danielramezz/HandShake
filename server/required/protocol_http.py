@@ -136,8 +136,10 @@ async def ping(payload: PingBody, request: Request):
     """Echo for round-trip-time measurements over HTTP."""
     user = require_user(request)
     for conn in hub.connections_of(user["id"]):
-        if conn.protocol == "sse" and payload.rtt is not None:
-            conn.rtt_ms = payload.rtt
+        if conn.protocol == "sse":
+            conn.last_heard = time.time()        # this phone is still there (heartbeat)
+            if payload.rtt is not None:
+                conn.rtt_ms = payload.rtt
     return {"t": payload.t}
 
 
@@ -195,8 +197,13 @@ async def stream(request: Request, after: int = 0):
                 try:
                     event = await asyncio.wait_for(conn.queue.get(), timeout=1.0)
                 except asyncio.TimeoutError:
-                    # Nothing to send. Did the phone go away?
+                    # Nothing to send. Did the phone go away? Either it closed the
+                    # connection, or it stopped sending its 5-second heartbeat
+                    # (POST /api/ping), e.g. airplane mode: then we close the stream.
                     if await request.is_disconnected():
+                        break
+                    if time.time() - conn.last_heard > config.SILENT_TIMEOUT_SECONDS:
+                        metrics.log(f"{user['username']} silent for {config.SILENT_TIMEOUT_SECONDS} s: stream closed")
                         break
                     idle += 1.0
                     if idle >= config.SSE_KEEPALIVE_SECONDS:

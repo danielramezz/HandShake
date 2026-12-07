@@ -214,7 +214,9 @@ const DEFAULTS = {
   textSize: "m",         // s | m | l
   wallpaper: "auto",     // behind chats and on the landing page (extras/wallpapers.js)
   chatWallpapers: {},    // peer -> wallpaper, for chats that have their own
-  enterToSend: true,
+  // Phones: the return key starts a new line (send with the button), like phone chat apps.
+  // Computers: Enter sends, Shift+Enter starts a new line.
+  enterToSend: !matchMedia("(hover: none) and (pointer: coarse)").matches,
   sounds: true,
   banners: true,         // in-app banner for messages in other chats
   readReceipts: true,    // tell others when I have read their messages

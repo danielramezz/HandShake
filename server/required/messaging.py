@@ -72,6 +72,13 @@ def send_message(sender: dict, to_username: str, client_msg_id: str, body: str,
 
     elapsed_ms = (time.perf_counter() - started) * 1000
     metrics.record_message(protocol, elapsed_ms, duplicate)
+    if not duplicate:
+        # The server log shows exactly what the server stored. For a secret chat
+        # that is ciphertext (base64): the server never sees the plaintext.
+        shown = body if len(body) <= 120 else body[:117] + "..."
+        kind = "ENCRYPTED aes-gcm" if encrypted else "plaintext"
+        metrics.console(f"message #{message['id']} {sender['username']} -> {recipient['username']} "
+                        f"via {protocol} ({kind}): {shown!r}")
     if duplicate:
         metrics.log(f"duplicate #{message['id']} from {sender['username']} ignored (retransmission)")
     # For the dashboard's moving packets: who, how, how big. Never the body.

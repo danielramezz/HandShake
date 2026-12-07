@@ -52,7 +52,7 @@ In Safari: **Share → Add to Home Screen**. Handshake gets its own icon and ope
 3. To make a chat secret: tap the **lock** in the chat header. Both people type the same chat password and check that the verification codes match.
 
 ## 5-minute demo script (practise it!)
-1. *(before the TA arrives)* Server running, `/dashboard` open on the laptop, the certificate installed on every iPhone, all 4 phones signed in. Every phone shows a lit ring next to "Chats" (connected) and no bar under it.
+1. *(before the TA arrives)* Server running, `/dashboard` open on the laptop, the certificate installed on every iPhone, all 4 phones signed in. Every phone shows a green dot next to "Chats" (connected) and no bar under it. **Set every phone's auto-lock to 10 minutes**: a locked phone drops its connection. On phones the return key starts a new line; tap the send button to send.
 2. **All clients connected:** the dashboard shows 4 users and 4 sockets, each with its own client IP:port.
 3. **Real-time, both directions:** A→B and B→A. Watch the ticks: ✓ stored on server → dim ✓✓ delivered to B's phone → bright ✓✓ when B opens the chat (read). While B types, A sees *typing…*. Tap a bubble → **Info** shows written → sent → delivered → read; open **Technical details** for the ACK time, protocol and bytes on the wire.
 4. **Distinct chat logs:** A chats with B and with C separately.

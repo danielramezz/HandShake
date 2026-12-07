@@ -76,6 +76,12 @@ class Metrics:
         self.events.append({"time": stamp, "text": text})
         print(f"[{stamp}] {text}", flush=True)
 
+    @staticmethod
+    def console(text: str) -> None:
+        """Print to the server's terminal only (never to the dashboard, which
+        people on the share link can see). Used for message bodies."""
+        print(f"[{time.strftime('%H:%M:%S')}] {text}", flush=True)
+
     # ---- live packet feed for the dashboard ---------------------------------
     def packet(self, kind: str, sender: str, recipient: str, protocol: str | None,
                message_id: int, nbytes: int) -> None:

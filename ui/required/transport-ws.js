@@ -19,8 +19,8 @@
 
 import { encode, decode } from "./hsp.js";
 
-const HEARTBEAT_MS = 10000;
-const PING_TIMEOUT_MS = 6000;
+const HEARTBEAT_MS = 5000;     // the server closes a connection that is silent for 9 s
+const PING_TIMEOUT_MS = 4000;
 
 /** Convert an HSP MSG frame into the app's message object. */
 function messageFromFrame({ headers, body }) {
@@ -221,7 +221,7 @@ export class WsTransport {
     });
   }
 
-  /** Every 10 s: a PING. No PONG means the link is dead (e.g. Wi-Fi lost). */
+  /** Every 5 s: a PING. No PONG means the link is dead (e.g. Wi-Fi lost). */
   async heartbeatTick() {
     try {
       await this.ping();

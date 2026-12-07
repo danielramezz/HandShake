@@ -1,0 +1,25 @@
+{
+  "server": "https://127.0.0.1:9573",
+  "payload_chars": 100,
+  "results": {
+    "plaintext": {
+      "count": 200,
+      "mean_ms": 1.298,
+      "p50_ms": 1.242,
+      "p95_ms": 1.638,
+      "max_ms": 6.017,
+      "stdev_ms": 0.405,
+      "frame_bytes": 207
+    },
+    "aes_gcm": {
+      "count": 200,
+      "mean_ms": 1.662,
+      "p50_ms": 1.599,
+      "p95_ms": 2.167,
+      "max_ms": 3.628,
+      "stdev_ms": 0.341,
+      "frame_bytes": 282
+    },
+    "key_derivation_ms_once": 33.0
+  }
+}

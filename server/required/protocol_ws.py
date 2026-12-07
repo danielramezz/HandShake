@@ -254,9 +254,17 @@ async def ws_endpoint(ws: WebSocket):
     writer = asyncio.create_task(writer_loop(ws, conn, last_id))
 
     # 4) Reader loop: runs until the client leaves or the socket dies.
+    #    A phone in airplane mode never closes its socket, it just goes silent.
+    #    Rule: no frame (not even the 5-second PING) for SILENT_TIMEOUT_SECONDS
+    #    means the phone is gone, so its connection is closed and counted out.
     try:
         while True:
-            event = await ws.receive()
+            try:
+                event = await asyncio.wait_for(ws.receive(), config.SILENT_TIMEOUT_SECONDS)
+            except asyncio.TimeoutError:
+                metrics.log(f"{user['username']} silent for {config.SILENT_TIMEOUT_SECONDS} s: connection closed")
+                break
+            conn.last_heard = time.time()
             if event["type"] == "websocket.disconnect":
                 break
             text = event.get("text")

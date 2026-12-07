@@ -5,6 +5,7 @@
 - One laptop runs the server; every team member's phone is a client (mobile web app) on the same Wi-Fi.
 - **Two application-layer protocols:** HSP/1.0, our own protocol over WebSocket, and HTTP REST + Server-Sent Events.
 - **Two additional features:** user registration with SQLite persistence, and symmetric AES-256-GCM end-to-end encryption.
+- **Design document (PDF, 3 pages):** [Handshake-Design-Document.pdf](Handshake-Design-Document.pdf).
 - Run: `.\start.bat` (Windows) or `./start.sh`, then scan the QR code shown in the terminal. `/` is a landing page with live numbers; its Handshake icon (or `/app`) opens the chat. Details: [docs/RUNNING.md](docs/RUNNING.md).
 
 ## 1. Architecture
@@ -48,8 +49,9 @@
   - Every message has a sender-chosen `client_msg_id` (UUID), and the database enforces `UNIQUE(sender, client_msg_id)`. A retransmission returns the original row (`duplicate: yes`) and is never delivered twice.
   - Phones also key messages by `sender:client_msg_id`, so the same message arriving live and in a sync shows once.
 - **Instant sync on reconnect:** messages get increasing server ids. On reconnect the phone says "I have everything up to id N" (HSP `HELLO last-id`, or SSE `Last-Event-ID`). The server replays the rest at once, like a **cumulative ACK**. N counts only ids that arrived on the receiving channel, never ids learned from our own ACKs (with HTTP the ACK and the delivery use different TCP connections).
-- **Failure detection:** a 10 s heartbeat (HSP PING/PONG, or `POST /api/ping` for HTTP) detects dead Wi-Fi links and reopens the connection; reconnect uses exponential back-off (0.5 s up to 8 s) plus the browser's `online` event.
-- **Graceful closed sockets:** each connection's `finally` block removes only that connection and broadcasts presence `offline`. A malformed frame gets `ERROR 400` and the session stays open. SSE disconnects are found within 1 s through `request.is_disconnected()`.
+- **Failure detection:** a **heartbeat every 5 s** (HSP PING/PONG, or `POST /api/ping` for HTTP). A missing PONG makes the phone reconnect (exponential back-off 0.5 s up to 8 s, plus the browser's `online` event).
+- **Silent phones are counted out:** a phone in airplane mode never closes its TCP connection, it just goes quiet. The server closes any connection that sends nothing for **9 s** (`config.SILENT_TIMEOUT_SECONDS`), so the active-connection count drops within about 10 s.
+- **Graceful closed sockets:** each connection's `finally` block removes only that connection and broadcasts presence `offline`. A malformed frame gets `ERROR 400` and the session stays open. A closed SSE stream is noticed within 1 s through `request.is_disconnected()`.
 
 ## 4. Application layer: two protocols
 
@@ -111,27 +113,32 @@ content-length: 44\r\n      ← body length in UTF-8 bytes (checked on receipt)
 - Tables: `users`, `sessions`, `messages` (`server/extras/database.py`). Message history follows the user to any device: a fresh phone logs in, says `last-id: 0` and receives the full history.
 - Passwords are stored as **PBKDF2-SHA256 (200k rounds, random salt)**, never in plain text, and compared with `hmac.compare_digest`. Hashing runs in a worker thread so the event loop never stalls.
 - Sessions work like the **cookies from Lecture 2**: a random 256-bit token in an `HttpOnly; Secure; SameSite=Strict` cookie maps to a database row. The browser attaches it to REST calls, the SSE stream and the WebSocket upgrade.
+- **Known limits:** one SQLite file on one laptop (no replica: if the disk is lost, history is lost); no password reset or account deletion from the app; a session lasts 30 days unless the user signs out.
 
 **B. Symmetric end-to-end encryption (AES-256-GCM, `ui/extras/crypto.js`)**
 - Both people type the same shared secret. **PBKDF2 (150k rounds)** turns it into a 256-bit AES key inside each phone. The key is not extractable and is never sent anywhere.
 - Each message gets a fresh 12-byte IV, and the body on the wire is `base64(IV ‖ ciphertext ‖ 16-byte tag)`. The **server and database only ever see ciphertext**.
 - The GCM tag provides **integrity**: a wrong key or a tampered message fails to decrypt (much stronger than the Internet checksum).
 - A **verification code** (SHA-256 of salt + secret) lets two people confirm out loud that they use the same key.
+- **Proof:** the server terminal logs every stored message. A secret one appears only as base64 ciphertext (`messaging.py`).
+- **Known limits:** the secret must be agreed in person (no key exchange protocol); no forward secrecy (one key per chat); the secret is kept in the phone's localStorage; the server still sees metadata (who talks to whom, when, message size).
 
 ## 6. Performance evaluation
 
-Method: `python -m benchmarks.bench latency|scale|crypto`. Sender and receiver run in one process, so a single clock (no skew) measures **one-way delivery time** (sender → server → receiver), sending one message at a time unless stated. Results are in `benchmarks/results/`.
+Method: `python -m benchmarks.bench latency|scale|crypto` (raw results in `benchmarks/results/`). Sender and receiver run in **one process**, so one clock (no skew) measures **one-way delivery time** (sender → server → receiver). Setup for every row: TLS on, 100-character messages, server and clients on one laptop (7 Dec 2026), so Wi-Fi distance is not part of these numbers.
 
-| Metric | Localhost baseline (laptop only, 10 Nov 2026) | Demo Wi-Fi (fill in) |
+| Metric | Setup | Result |
 |---|---|---|
-| 1. Latency, HSP/WebSocket, 100-char message | mean 2.9 ms · p95 3.6 ms | _to measure_ |
-| 2. Protocol comparison, HTTP POST + SSE | mean 5.7 ms · p95 7.2 ms (≈2× HSP) | _to measure_ |
-| 3. Scalability, all clients sending at once (10 msgs each) | 2 clients: 45 ms · 10: 202 ms · 25: 463 ms (mean); throughput ≈ 420 msg/s throughout | _to measure_ |
-| E2EE comparison: plaintext vs AES-GCM | 3.1 ms vs 3.0 ms (no measurable cost) · frame 207 B → 282 B (+36 %) | _to measure_ |
+| 1. Latency, HSP/WebSocket | 2 clients, 200 messages, one at a time | mean **1.3 ms** · p95 1.6 ms |
+| 2. Protocol comparison, HTTP POST + SSE | same as 1 | mean **4.4 ms** · p95 5.1 ms (**≈3.3× HSP**) |
+| 3. Scalability, HSP | 2 / 10 / 25 / 50 clients in a ring, each sends 20 at once | mean 32 / 152 / 377 / 758 ms; **≈1,160 msg/s** at every size |
+| 3. Scalability, HTTP + SSE | same as above | mean 7 / 33 / 83 / 164 ms; **≈230 msg/s** at every size |
+| E2EE: plaintext vs AES-256-GCM | 200 messages, HSP | 1.30 vs 1.66 ms (+0.36 ms) · frame 207 → 282 B (+36 %) · key derivation once per chat 33 ms |
 
-- **Why HTTP is slower:** each send is a separate HTTP request/response with much larger headers, and the receiver's copy travels on a different (SSE) response. HSP uses one full-duplex connection with small text headers. HTTP keep-alive reuses a connection only until it is idle for 5 s; after that a send also pays a new TCP + TLS handshake (not included in the numbers above).
-- **Why throughput levels off:** every message is committed to SQLite **before** the ACK (the durability that gives "no loss"). Bursts queue behind those disk writes, so latency grows with the number of clients while throughput stays flat.
-- **Network conditions:** Settings → Advanced → *Check connection speed* sends 20 pings (avg / min / max / jitter) over the active protocol. Run it near the router and far from it.
+- **Why HTTP is slower:** every send is a separate request/response with full HTTP headers and the cookie, and the receiver's copy comes back on a different (SSE) response. HSP keeps one full-duplex connection with small text headers.
+- **Why latency grows with clients but throughput stays flat:** each message is committed to SQLite **before** the ACK (the durability behind "no loss"), so bursts queue behind disk writes. HSP is pipelined (a client sends all 20 without waiting), so its queue is longer but throughput is about 5× higher. HTTP is stop-and-wait (one message in flight per client), so each message waits less but fewer get through per second.
+- **Encryption costs almost nothing in time;** the size grows because of the 12-byte IV, the 16-byte tag and base64.
+- **On the demo Wi-Fi:** run the same commands from a second laptop with `--server https://<server-ip>:8443`, near and far from the router; *Settings → Advanced → Check connection speed* gives 20 pings (average, best, worst, jitter) from a phone.
 
 ## 7. Repository structure
 

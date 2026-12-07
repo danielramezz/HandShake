@@ -1,0 +1,124 @@
+<!doctype html>
+<!-- Source of Handshake-Design-Document.pdf (3 pages, 11 pt). To update it: edit this file,
+     open it in Edge or Chrome, Ctrl+P, "Save as PDF", Margins: Default, Scale: 100 %. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Handshake - Design document</title>
+<style>
+@font-face { font-family: "Chivo"; font-weight: 100 900; src: url("../ui/vendor/fonts/chivo.woff2") format("woff2"); }
+@font-face { font-family: "Chivo Mono"; font-weight: 100 900; src: url("../ui/vendor/fonts/chivo-mono.woff2") format("woff2"); }
+@page { size: A4; margin: 12mm 13mm 12mm; }
+* { box-sizing: border-box; }
+html { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+body { margin: 0; font: 11pt/1.3 "Chivo", Arial, sans-serif; color: #111; }
+h1 { font-size: 17pt; margin: 0; letter-spacing: -.02em; }
+.sub { font-size: 11pt; color: #444; margin: 1pt 0 4pt; }
+h2 { font-size: 12pt; margin: 7pt 0 2pt; padding-top: 3pt; border-top: 1.5px solid #111; break-after: avoid; }
+h3 { font-size: 11pt; margin: 4pt 0 1pt; break-after: avoid; }
+ul { margin: 0 0 2pt; padding-left: 13pt; }
+li { margin: 0.5pt 0; }
+code { font-family: "Chivo Mono", Consolas, monospace; font-size: 11pt; }
+table { width: 100%; border-collapse: collapse; margin: 2pt 0 3pt; font-size: 11pt; }
+th { text-align: left; background: #111; color: #fff; padding: 1.5pt 4pt; font-weight: 700; }
+td { padding: 1.2pt 4pt; border-bottom: 1px solid #ccc; vertical-align: top; }
+tr { break-inside: avoid; }
+.frame { font-family: "Chivo Mono", Consolas, monospace; font-size: 11pt; line-height: 1.25; background: #f0f0f2; border-radius: 4px; padding: 3pt 6pt; white-space: pre; margin: 2pt 0 3pt; }
+.k { white-space: nowrap; font-weight: 700; }
+</style>
+</head>
+<body>
+<h1>Handshake: Real-Time Client-Server Messaging</h1>
+<p class="sub">CSEN 503 · Winter 2026 · Team: Name (ID) · Name (ID) · Name (ID) · Name (ID)</p>
+<ul>
+  <li><b>System:</b> one laptop is the server (Python, FastAPI + uvicorn, SQLite); each member's phone is a client (mobile web app in the browser). All on one Wi-Fi.</li>
+  <li><b>Two application protocols:</b> HSP/1.0 (our own, inside WebSocket frames) and HTTP REST + Server-Sent Events. <b>Two additional features:</b> registration with persistent storage, and AES-256-GCM end-to-end encryption.</li>
+  <li><b>Design:</b> each protocol module only translates its wire format; one shared core (<code>messaging.py</code>) validates, stores, ACKs and delivers. A hub gives every socket its own queue and writer task, so a slow or dead phone never blocks others.</li>
+</ul>
+
+<h2>1. Network and link layer</h2>
+<ul>
+  <li>The router's DHCP gives the laptop and phones private IPs in one subnet. The server finds its LAN IP, listens on <code>0.0.0.0:8443</code> and prints the URL and a QR code: no one types an IP or edits code to join.</li>
+  <li>Phones reach the laptop directly through the access point (one 802.11 LAN, ARP resolves the MAC; no NAT in between). Networks with client isolation need a phone hotspot.</li>
+  <li>HTTPS with our own local CA: it signs a certificate for the laptop's IPs; each iPhone trusts it once. Needed because iOS refuses WebSockets to untrusted certificates and Web Crypto needs a secure page.</li>
+</ul>
+
+<h2>2. Transport layer</h2>
+<ul>
+  <li><b>TCP</b> for everything (WebSocket and HTTP run on TCP): chat needs reliable, in-order delivery. Many phones at once on one asyncio loop; each socket is identified by its 4-tuple.</li>
+  <li><b>No loss</b> (application-level rdt 3.0): the server ACKs only <b>after the database commit</b>; the phone keeps every message in a persistent <b>outbox</b> and retransmits until ACKed (4 s timeout, and at once after reconnecting).</li>
+  <li><b>No duplicates:</b> each message carries a sender-chosen <code>msg-id</code>; the database enforces <code>UNIQUE(sender, msg-id)</code>, so a retransmission returns the original row and is delivered once.</li>
+  <li><b>Instant sync:</b> server ids always increase. On reconnect the phone says "I have up to id N" (HSP <code>HELLO last-id</code>, SSE <code>Last-Event-ID</code>) and receives the rest at once, like a cumulative ACK.</li>
+  <li><b>Closed sockets:</b> only that connection is removed. A phone in airplane mode never closes its socket, so phones send a heartbeat every 5 s and the server closes any connection silent for 9 s: the active count drops within about 10 s.</li>
+</ul>
+
+<h2>3. Application layer: Protocol 1, HSP/1.0 (custom, in WebSocket text frames)</h2>
+<div class="frame">HSP/1.0 SEND\r\n           start line: version + command
+msg-id: 3f2a9c1e-…\r\n     header lines, "name: value"
+to: bob\r\nenc: none\r\ncontent-length: 11\r\n
+\r\n                       blank line ends the headers
+Hello, Bob!                body (plaintext, or base64 ciphertext)</div>
+<table>
+  <tr><th style="width:25%">Message type</th><th style="width:31%">Fields</th><th>Meaning</th></tr>
+  <tr><td class="k">HELLO → WELCOME</td><td><code>last-id</code> / <code>user</code></td><td>First frame; ask for every message after <code>last-id</code></td></tr>
+  <tr><td class="k">MSG … SYNCED</td><td><code>id, from, to, msg-id, enc</code></td><td>Delivery (live or backlog); SYNCED = backlog done</td></tr>
+  <tr><td class="k">SEND → ACK</td><td><code>msg-id, to, enc</code> / <code>id, duplicate</code></td><td>New message; ACK = stored in the database</td></tr>
+  <tr><td class="k">RECEIPT, TYPING</td><td><code>to, type, up-to</code> / <code>to</code></td><td>Cumulative read/delivered ticks; typing is never stored</td></tr>
+  <tr><td class="k">DELETE → DELETED</td><td><code>id</code> / <code>id, msg-id, from, to</code></td><td>Sender deletes for everyone; both phones told</td></tr>
+  <tr><td class="k">PING/PONG, ERROR</td><td><code>t, rtt</code> / <code>code, reason</code></td><td>Heartbeat + RTT; HTTP-style error codes</td></tr>
+</table>
+<ul>
+  <li><b>Rules:</b> HELLO must be first; ACK only after storing; a bad frame gets <code>ERROR 400</code> and the session continues; header values may not contain newlines; <code>content-length</code> must equal the body's UTF-8 byte count (checked on both sides). The body is taken byte-exact, so Arabic, quotes, braces, <code>|</code>, <code>\</code> and multiple lines arrive unchanged.</li>
+</ul>
+
+<h2>4. Protocol 2: HTTP REST + Server-Sent Events (standard)</h2>
+<ul>
+  <li><b>Send:</b> <code>POST /api/messages</code> with JSON <code>{client_msg_id, to, body, encrypted}</code>; the <b>200 response is the ACK</b> (<code>{id, duplicate}</code>). One message in flight per phone (stop-and-wait) keeps the order.</li>
+  <li><b>Receive:</b> <code>GET /api/stream</code>, one never-ending <code>text/event-stream</code> response: <code>id: &lt;msg id&gt;</code>, <code>event: message | receipt | typing | deleted | synced</code>, <code>data: {json}</code>. The browser reconnects by itself and sends <code>Last-Event-ID</code>.</li>
+  <li>Same features as HSP: <code>POST /api/receipts</code>, <code>POST /api/typing</code>, <code>DELETE /api/messages/{id}</code>, <code>POST /api/ping</code> (heartbeat). Switch protocols in Settings → Advanced.</li>
+</ul>
+<h3>How the two differ</h3>
+<ul>
+  <li><b>HSP:</b> one persistent full-duplex connection, small text headers, pipelined sends (many messages in flight). Custom, so we define syntax and rules ourselves.</li>
+  <li><b>HTTP + SSE:</b> a request/response with full headers and cookie per send, and delivery on a second (SSE) connection. Standard, stateless per request, easy to debug, passes proxies that block WebSockets. About 3× slower per message (section 6).</li>
+  <li><b>Metrics</b> (<code>/dashboard</code>, live over SSE): active connections per protocol, messages/s and bytes/s, average RTT, server processing time, each socket's 4-tuple, event log.</li>
+</ul>
+
+<h2>5. Additional features</h2>
+<h3>A. Registration and persistent storage (SQLite)</h3>
+<ul>
+  <li><b>What:</b> accounts with sign-up and sign-in; full message history on any device, kept across server restarts.</li>
+  <li><b>How:</b> tables <code>users, sessions, messages, receipts</code>. Passwords stored as PBKDF2-SHA256 (200k rounds, random salt), compared in constant time. A random token in an <code>HttpOnly; Secure; SameSite=Strict</code> cookie is the session. <b>Main decision:</b> the server ACKs only after the commit, so a restart loses no accepted message; a new device asks for "everything after id 0".</li>
+  <li><b>Known limits:</b> one database file on one laptop (no replica); no password reset or account deletion; sessions last 30 days.</li>
+</ul>
+<h3>B. Symmetric end-to-end encryption (AES-256-GCM, browser Web Crypto)</h3>
+<ul>
+  <li><b>What:</b> a "secret chat" that only the two phones can read; the server stores and logs only ciphertext.</li>
+  <li><b>How (main decision: the key never travels):</b> both people type the same chat password, agreed in person; PBKDF2 (150k rounds) turns it into a non-extractable AES-256 key inside each phone. Each message: fresh 12-byte IV, body = base64(IV ‖ ciphertext ‖ 16-byte tag); the GCM tag detects a wrong key or tampering. A verification code lets both confirm the same key.</li>
+  <li><b>Known limits:</b> password shared manually (no key-exchange protocol); no forward secrecy; the secret is stored in the phone's localStorage; the server still sees metadata (who, when, size).</li>
+</ul>
+
+<h2>6. Performance evaluation</h2>
+<ul>
+  <li><b>Method:</b> <code>python -m benchmarks.bench latency | scale | crypto</code>. Sender and receiver in one process, so one clock measures one-way delivery (sender → server → receiver). TLS on, 100-character messages, raw results in <code>benchmarks/results/</code>. Laptop-only run (7 Dec 2026); for Wi-Fi rows run the same commands from a second laptop.</li>
+</ul>
+<table>
+  <tr><th style="width:27%">Metric</th><th style="width:33%">Setup</th><th>Result</th></tr>
+  <tr><td class="k">1. Latency (HSP)</td><td>2 clients, 200 messages, one at a time</td><td>mean <b>1.3 ms</b>, p95 1.6 ms</td></tr>
+  <tr><td class="k">2. HSP vs HTTP</td><td>same, HTTP POST + SSE</td><td>mean <b>4.4 ms</b>, p95 5.1 ms (≈3.3× HSP)</td></tr>
+  <tr><td class="k">3. Scalability</td><td>2/10/25/50 clients in a ring, 20 messages each at once</td><td>HSP 32/152/377/758 ms, ≈1,160 msg/s · HTTP 7/33/83/164 ms, ≈230 msg/s</td></tr>
+  <tr><td class="k">E2EE vs plain</td><td>200 messages, HSP</td><td>1.66 vs 1.30 ms; frame 282 vs 207 B (+36 %)</td></tr>
+</table>
+<ul>
+  <li><b>HTTP is slower</b> because each send is a full request/response with headers and cookie, and delivery returns on a separate SSE connection; HSP reuses one open connection.</li>
+  <li><b>Latency grows with clients while throughput stays flat:</b> every message is committed to SQLite before its ACK, so bursts queue. HSP pipelines (higher throughput, longer queue); HTTP is stop-and-wait (shorter wait, ≈5× lower throughput).</li>
+  <li><b>Encryption</b> adds only 0.36 ms; the frame grows by the IV, the tag and base64.</li>
+</ul>
+
+<h2>7. Repository and how to run</h2>
+<ul>
+  <li><code>server/required/</code> (network, hub, hsp, protocol_ws, protocol_http, messaging, metrics), <code>server/extras/</code> (auth, database, tunnel), <code>ui/required/</code> (app, transports, store, hsp.js), <code>ui/extras/</code> (crypto, inspector…), <code>tests/</code>, <code>benchmarks/</code>.</li>
+  <li><b>Run:</b> <code>.\start.bat</code> (or <code>./start.sh</code>), then scan the QR code on every phone. Tests: <code>python -m pytest</code>. Details: <code>README.md</code>, <code>docs/RUNNING.md</code>.</li>
+</ul>
+</body>
+</html>

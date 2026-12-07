@@ -56,6 +56,7 @@ class Connection:
         self.messages_in = 0
         self.messages_out = 0
         self.rtt_ms: float | None = None    # last round-trip time the client reported
+        self.last_heard = time.time()       # when this client last sent us anything
         self.queue: asyncio.Queue = asyncio.Queue()
 
     def push(self, event: dict) -> None:
