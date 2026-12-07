@@ -1,155 +1,418 @@
-# Handshake: Real-Time Client-Server Messaging
+# Handshake
+
+**Real-time chat for the people in the room: one laptop is the server, every phone is a client, and every message arrives once, in order, even after the Wi-Fi drops.**
 
 **CSEN 503 · Winter 2026 · Daniel Ramez 64-2852**
 
-- One laptop runs the server; every team member's phone is a client (mobile web app) on the same Wi-Fi.
-- **Two application-layer protocols:** HSP/1.0, our own protocol over WebSocket, and HTTP REST + Server-Sent Events.
-- **Two additional features:** user registration with SQLite persistence, and symmetric AES-256-GCM end-to-end encryption.
-- **Design document (PDF, 3 pages):** [Handshake-Design-Document.pdf](Handshake-Design-Document.pdf) (source: `docs/design-document.html`).
-- Run: `.\start.bat` (Windows) or `./start.sh`, then scan the QR code shown in the terminal. `/` is a landing page with live numbers; its Handshake icon (or `/app`) opens the chat. Details: [docs/RUNNING.md](docs/RUNNING.md).
+![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-asyncio-009688?logo=fastapi&logoColor=white)
+![SQLite](https://img.shields.io/badge/SQLite-persistent-003B57?logo=sqlite&logoColor=white)
+![No build step](https://img.shields.io/badge/client-plain%20HTML%20%2B%20JS-555)
 
-## 1. Architecture
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-dark.svg">
+  <img alt="Architecture of Handshake: phones and a laptop browser on the same Wi-Fi talk to one Python server through two protocols (HSP/1.0 over WebSocket, HTTP + SSE); both protocols call the same messaging core, which stores messages in SQLite and pushes them through a hub with one queue per connection." src="docs/architecture-light.svg" width="100%">
+</picture>
 
+Handshake is a messaging app built for a networks course. It runs on **your own Wi-Fi**: the laptop serves a mobile web app, phones open it by scanning a QR code, and people chat in real time. It implements **two application-layer protocols** side by side (our own **HSP/1.0** and standard **HTTP + Server-Sent Events**), adds **accounts with a database** and **end-to-end encryption**, and proves the hard parts (no loss, no duplicates, instant resync) with tests.
+
+> [!NOTE]
+> **Design document (PDF, 3 pages):** [Handshake-Design-Document.pdf](Handshake-Design-Document.pdf) (source: `docs/design-document.html`). Step-by-step demo and phone setup: [docs/RUNNING.md](docs/RUNNING.md).
+>
+> **Demo video:** TODO, add a short screen recording of two phones chatting.
+
+## Contents
+
+- [Features](#features)
+- [Architecture](#architecture)
+- [How a message travels](#how-a-message-travels)
+- [The two protocols](#the-two-protocols)
+- [Tech stack](#tech-stack)
+- [Getting started](#getting-started)
+- [Configuration](#configuration)
+- [API reference](#api-reference)
+- [Project structure](#project-structure)
+- [Deployment](#deployment)
+- [Testing and performance](#testing-and-performance)
+- [Known limits and roadmap](#known-limits-and-roadmap)
+- [Contributing](#contributing)
+- [License](#license)
+
+## Features
+
+- **Join by QR code.** The server finds its own Wi-Fi address and prints a QR code; nobody types an IP or edits code.
+- **Two protocols, one app.** Protocol A is **HSP/1.0** (ours) inside WebSocket frames; protocol B is **HTTP POST + Server-Sent Events**. Switch in *Settings → Advanced*; if WebSockets are blocked, the app falls back to B by itself.
+- **No message loss.** The server sends an ACK only **after** the message is saved; the phone keeps unconfirmed messages in an **outbox** and resends them.
+- **No duplicates.** Every message carries an id chosen by the phone; the database refuses the same id twice.
+- **Instant resync.** A phone back from airplane mode says "I have everything up to message N" and gets the rest at once, without a refresh.
+- **Resilient connections.** A heartbeat every 5 s; a phone that goes silent for 9 s is counted out, without disturbing anyone else.
+- **Accounts and history.** Sign up, sign in on any device and see the full history, even after the server restarts.
+- **Secret chats.** AES-256-GCM end-to-end encryption in the browser; the server stores, and logs, only ciphertext.
+- **Live metrics.** `/dashboard` shows active connections per protocol, messages/s, bytes/s, round-trip time and every socket's IP:port.
+- **A real chat UI.** Delivered and read ticks, typing indicator, delete for me / for everyone, archive and delete chats by swiping, light and dark themes.
+
+## Architecture
+
+The picture above is the whole system. Everything on the right runs in **one Python process** on the laptop, on one HTTPS port (8443). Each box is a real file:
+
+- **Phones · `ui/app.html`.** The chat app, plain HTML + JavaScript served by the laptop (works with no internet). `ui/required/store.js` keeps a local copy of the chats and the **outbox**; `ui/extras/crypto.js` encrypts secret chats before anything leaves the phone. Two interchangeable transports, `transport-ws.js` and `transport-http.js`, expose the same functions (`start`, `send`, `ping`, `stop`), which is why the app can switch protocol while it runs.
+- **`protocol_ws.py` (protocol A) and `protocol_http.py` (protocol B).** Translators only. They turn their wire format into a call to the core and the core's answers back into frames or HTTP responses. Keeping them thin means both protocols follow exactly the same rules.
+- **`messaging.py` (the core).** The one place that decides what a message is: it validates it, **stores it first**, then hands it to the hub for delivery, and only then is the ACK sent. Delete-for-everyone, read receipts and typing also pass through here.
+- **`hub.py`.** Knows every open connection. It gives **each socket its own queue and writer task**, so a slow or dead phone only blocks itself. It also tracks presence and "last seen".
+- **`auth.py`.** Registration and sign-in. Passwords are stored as PBKDF2-SHA256 hashes; the session is a random token in an `HttpOnly` cookie that the browser attaches to every request and to the WebSocket upgrade.
+- **SQLite (`handshake.db`, via `server/extras/database.py`).** Users, sessions, messages and receipts in one file. The `UNIQUE(sender, msg-id)` rule is what makes duplicates impossible.
+- **`metrics.py` + `/dashboard`.** Counts connections, messages and bytes per second and streams a snapshot to the dashboard over SSE.
+- **`network.py`.** Finds the laptop's LAN address, prints the QR code, and runs a small **local certificate authority** so phones can use HTTPS (iPhones refuse WebSockets without it, and browsers only allow encryption on secure pages).
+- **cloudflared (optional, `share.bat`).** Opens an *outgoing* tunnel to Cloudflare so friends on other networks can join through a public HTTPS link. The graded demo uses the Wi-Fi only.
+
+## How a message travels
+
+```mermaid
+sequenceDiagram
+  autonumber
+  actor A as Alice
+  participant PA as Alice's phone
+  participant WS as protocol_ws.py
+  participant M as messaging.py
+  participant DB as SQLite
+  participant H as hub.py
+  participant PB as Bob's phone
+  A->>PA: types "hi" and taps send
+  PA->>PA: save in outbox with msg-id (a UUID)
+  PA->>WS: HSP/1.0 SEND (msg-id, to: bob)
+  WS->>M: send_message()
+  M->>DB: INSERT OR IGNORE
+  DB-->>M: stored as id 42
+  M->>H: deliver to Bob (and Alice's other devices)
+  WS-->>PA: ACK (msg-id, id: 42, duplicate: no)
+  PA->>PA: remove from outbox, show one tick
+  H-->>PB: MSG id 42
+  PB-->>WS: RECEIPT delivered up-to 42
+  alt the ACK is lost (Wi-Fi drops)
+    PA->>WS: SEND again after 4 s, same msg-id
+    WS->>M: send_message()
+    M->>DB: INSERT OR IGNORE
+    DB-->>M: already stored, returns id 42
+    WS-->>PA: ACK (id: 42, duplicate: yes)
+    Note over M,PB: nothing is delivered twice
+  end
 ```
- Phone (browser)                                Laptop: one Python process (asyncio), port 8443, TLS
- ┌─────────────────────────┐   wss://  /ws      ┌───────────────┐
- │ app.js  (UI + state)    │ ─── HSP/1.0 ─────▶ │ protocol_ws   │──┐
- │ transport-ws.js  ───────┤                    └───────────────┘  │   ┌──────────────┐   ┌────────────┐
- │ transport-http.js ──────┤   https:// POST    ┌───────────────┐  ├──▶│ messaging.py │──▶│ database   │
- │ store.js (cache+outbox) │ ─── + SSE stream ▶ │ protocol_http │──┘   │ (shared core)│   │ (SQLite)   │
- │ crypto.js (AES-GCM)     │                    └───────────────┘      └──────┬───────┘   └────────────┘
- └─────────────────────────┘        ▲                                         ▼
-                                    └──────── events ◀──── hub.py (one outgoing queue per socket)
+
+This is application-level reliability in the style of **rdt 3.0**: a sequence id, an ACK, a timeout and a retransmission, with duplicate detection at the receiver. TCP already guarantees the bytes reach the laptop, but a TCP ACK does not mean "saved"; our ACK is sent only after the database commit, so when the phone sees it, the message is safe. Protocol B follows the same steps: the `POST` is the SEND, its `200 OK` is the ACK, and Bob receives an SSE event instead of an HSP `MSG`.
+
+**Coming back from airplane mode.** Message ids only ever grow, so "the last id I have" is enough to resync, like a cumulative ACK:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant PB as Bob's phone
+  participant S as Server
+  Note over PB: offline, the last id it has is 40
+  PB->>S: reconnect, HELLO last-id 40
+  S-->>PB: WELCOME
+  S-->>PB: MSG 41, MSG 42 (everything after 40)
+  S-->>PB: SYNCED count 2
+  PB->>S: SEND whatever is still in the outbox
 ```
 
-- **Layered design:** each protocol module only translates its wire format. The rules for storing, ACKing and delivering live once, in `messaging.py`.
-- **Hub with a queue per connection:** the hub only enqueues events. Each socket has its own writer task. A slow or dead phone blocks only its own queue, never the others.
-- **Both transports have the same interface** (`start / send / ping / stop`), so the phone can switch protocols at runtime from Settings.
-- **One port and one process** serve the web client, the REST API, the SSE streams, the WebSocket and the `/dashboard`.
+Protocol B does the same with `GET /api/stream?after=40`; if the stream breaks, the browser reconnects by itself and sends the `Last-Event-ID` header.
 
-## 2. Network & link layer
+**Keeping connections honest.** A phone in airplane mode never closes its TCP connection; it just goes quiet. Both sides watch for that:
 
-- **Discovery:** the Wi-Fi router's DHCP server gives the laptop and the phones private IPs in one subnet (e.g. `192.168.1.0/24`). At start-up the server finds its LAN IP (`network.py:get_lan_ip`) and prints the URL plus a **QR code**, so nobody types an IP.
-- **Listening:** `0.0.0.0:8443` (all interfaces). Phones reach the laptop directly through the access point, with no router hop and no NAT between them.
-- **Link layer:** all devices share one 802.11 LAN; ARP maps the laptop's IP to its MAC, so frames go phone → AP → laptop. Networks with *client isolation* block this and need our own router or hotspot.
-- **TLS with a local CA:** the server creates a *Handshake Local CA* once, and uses it to sign a server certificate whose SAN lists the laptop's current IPs (re-issued automatically when the IP changes). Each iPhone installs and trusts the CA once (`/ca.cer`); iOS refuses WebSockets to untrusted certificates.
-- **Why TLS:** it encrypts every phone-to-laptop hop and makes the page a *secure origin*, which the browser requires for Web Crypto (E2EE). If a phone still cannot open a WebSocket, the client falls back to Protocol 2 by itself.
-- **No internet needed:** no CDNs. Everything, including the fonts (`ui/vendor/`), is served from the laptop.
-- **Optional remote access (`--share`, off by default):** the laptop's private IP is behind NAT, so outsiders can't connect in. `cloudflared` opens an *outgoing* connection to Cloudflare (NAT allows that) and gets a public `https://…trycloudflare.com` address that forwards back down that connection. WebSocket passes through; the free tunnel buffers SSE, so remote phones use Protocol 1.
-
-## 3. Transport layer
-
-- **TCP for everything** (WebSocket and HTTP both run on TCP): reliable, in-order delivery, which a chat needs (Lecture 6 table: text messaging = no loss).
-- **Many simultaneous clients:** one asyncio event loop. Each phone gets its own TCP socket, demultiplexed by its **4-tuple**. The dashboard lists every socket's client and server `IP:port`.
-- **Bidirectional:** a WebSocket is full duplex. HTTP gets server push through one long-lived SSE response.
-- **No message loss (application-level rdt, like rdt3.0: ACK + timeout + retransmission):** HTTP is stop-and-wait, HSP is pipelined with one ACK per message.
-  - A TCP ACK only proves bytes reached the server's kernel, not that the app stored them. So we add an **application ACK, sent only after the database commit**.
-  - The phone keeps every message in a persistent **outbox** (localStorage) and **retransmits** what is not ACKed after about 4-6 s, even after a reload or a new login.
-- **No duplication:**
-  - Every message has a sender-chosen `client_msg_id` (UUID), and the database enforces `UNIQUE(sender, client_msg_id)`. A retransmission returns the original row (`duplicate: yes`) and is never delivered twice.
-  - Phones also key messages by `sender:client_msg_id`, so the same message arriving live and in a sync shows once.
-- **Instant sync on reconnect:** messages get increasing server ids. On reconnect the phone says "I have everything up to id N" (HSP `HELLO last-id`, or SSE `Last-Event-ID`). The server replays the rest at once, like a **cumulative ACK**. N counts only ids that arrived on the receiving channel, never ids learned from our own ACKs (with HTTP the ACK and the delivery use different TCP connections).
-- **Failure detection:** a **heartbeat every 5 s** (HSP PING/PONG, or `POST /api/ping` for HTTP). A missing PONG makes the phone reconnect (exponential back-off 0.5 s up to 8 s, plus the browser's `online` event).
-- **Silent phones are counted out:** a phone in airplane mode never closes its TCP connection, it just goes quiet. The server closes any connection that sends nothing for **9 s** (`config.SILENT_TIMEOUT_SECONDS`), so the active-connection count drops within about 10 s.
-- **Graceful closed sockets:** each connection's `finally` block removes only that connection and broadcasts presence `offline`. A malformed frame gets `ERROR 400` and the session stays open. A closed SSE stream is noticed within 1 s through `request.is_disconnected()`.
-
-## 4. Application layer: two protocols
-
-**Protocol 1: HSP/1.0 (custom, inside WebSocket text frames).** It copies the HTTP message format from Lecture 2:
-
+```mermaid
+stateDiagram-v2
+  [*] --> Connecting
+  Connecting --> Syncing: socket open, HELLO sent
+  Syncing --> Online: SYNCED received
+  Online --> Reconnecting: no PONG in 4 s, or socket closed
+  Reconnecting --> Connecting: wait 0.5 s up to 8 s, or the phone is back online
+  Connecting --> Reconnecting: open failed
+  state "Online (heartbeat: PING every 5 s)" as Online
 ```
-HSP/1.0 SEND\r\n            ← start line: version + command
-msg-id: 3f2a9c1e-…\r\n      ← header lines "name: value"
+
+The phone reconnects as soon as a heartbeat goes unanswered. On the server, any connection that sends nothing for 9 s (`SILENT_TIMEOUT_SECONDS`) is closed, so the active-connection count drops within about 10 s. Only that connection is removed; everyone else keeps chatting.
+
+**What is stored.** One SQLite file, four tables:
+
+```mermaid
+erDiagram
+  users ||--o{ sessions : "signs in with"
+  users ||--o{ messages : "sends and receives"
+  users ||--o{ receipts : "reports"
+  users {
+    int id PK
+    text username UK
+    text display_name
+    text password_hash
+    text salt
+    real last_seen
+  }
+  sessions {
+    text token PK
+    int user_id FK
+  }
+  messages {
+    int id PK
+    int sender_id FK
+    int recipient_id FK
+    text client_msg_id
+    text body
+    int encrypted
+    text protocol
+    real server_ts
+    real deleted_at
+  }
+  receipts {
+    int reader_id PK
+    int sender_id PK
+    int delivered_up_to
+    int read_up_to
+  }
+```
+
+`messages` has `UNIQUE(sender_id, client_msg_id)`: that single rule turns every retransmission into a harmless no-op. `body` holds plaintext or, for a secret chat, base64 ciphertext. A deleted message keeps its row (so ids stay gap-free for resync) but its body is wiped. `receipts` stores one number per pair of people, "everything up to id N", the same idea as TCP's cumulative ACK.
+
+## The two protocols
+
+### Protocol A: HSP/1.0 (ours, inside WebSocket text frames)
+
+It copies the shape of an HTTP message: a start line, `name: value` headers, a blank line, then the body.
+
+```text
+HSP/1.0 SEND\r\n
+msg-id: 3f2a9c1e-7b4d-4e0a-9c61-2f8d1b0e5a77\r\n
 to: bob\r\n
-enc: aes-gcm\r\n
-content-length: 44\r\n      ← body length in UTF-8 bytes (checked on receipt)
-\r\n                        ← blank line ends the headers
-<body: plaintext or base64 ciphertext>
+enc: none\r\n
+content-length: 11\r\n
+\r\n
+Hello, Bob!
 ```
 
-| Command | Dir | Key headers | Meaning |
+| Command | Direction | Key headers | Meaning |
 |---|---|---|---|
-| `HELLO` | C→S | `last-id` | Must be the first frame (like SMTP `EHLO`). Asks for every message after `last-id` |
-| `WELCOME` / `SYNCED` | S→C | `user` / `count, last-id` | Handshake accepted / backlog finished |
-| `SEND` | C→S | `msg-id, to, enc, sent-at` | A new message |
-| `ACK` | S→C | `msg-id, id, duplicate` | Stored in the database (`duplicate: yes` = retransmission ignored) |
-| `MSG` | S→C | `id, from, to, msg-id, enc, via` (+ `deleted: yes`) | Message delivery (live or backlog). A deleted one has an empty body |
-| `DELETE` | C→S | `id` | "Delete my message N for everyone". Only the sender may; the text is wiped from the database |
-| `DELETED` | S→C | `id, msg-id, from, to` | Sent to **both** people's phones; also replayed after `HELLO` for cached messages (id ≤ `last-id`) deleted meanwhile |
-| `PRESENCE` | S→C | `user, status, name, last-seen` | A user came online or went offline, or changed their profile |
-| `RECEIPT` | both | C→S `to, type, up-to` · S→C `from, delivered, read` | "I received/read your messages up to id N": cumulative, stored (✓✓ and read ticks) |
-| `TYPING` | both | `to` / `from` | Temporary "typing…" signal: forwarded, **never stored** |
-| `PING` / `PONG` | both | `t, rtt` | Heartbeat + round-trip time |
-| `ERROR` | S→C | `code, reason, msg-id` | HTTP-style codes: 400 bad frame, 404 no such user (or not your message), 413 too long |
-| `BYE` | C→S | none | Clean close |
+| `HELLO` → `WELCOME` | phone → server → phone | `last-id` / `user` | Must be the first frame; asks for every message after `last-id` |
+| `MSG` … `SYNCED` | server → phone | `id, from, to, msg-id, enc` / `count, last-id` | A delivered message (live or backlog); SYNCED ends the backlog |
+| `SEND` → `ACK` | phone → server → phone | `msg-id, to, enc, sent-at` / `msg-id, id, duplicate` | A new message; ACK = stored in the database |
+| `RECEIPT` | both ways | `to, type, up-to` / `from, delivered, read` | "I received / read everything up to id N" |
+| `TYPING` | both ways | `to` / `from` | Temporary signal, forwarded but **never stored** |
+| `DELETE` → `DELETED` | phone → server → both phones | `id` / `id, msg-id, from, to` | Delete my own message for everyone |
+| `PRESENCE` | server → phone | `user, status, name, last-seen` | Someone came online, went offline or changed profile |
+| `PING` / `PONG` | both ways | `t, rtt` | Heartbeat and round-trip time |
+| `ERROR` | server → phone | `code, reason, msg-id` | HTTP-style codes: 400 bad frame, 404 no such user, 413 too long |
+| `BYE` | phone → server | | Clean close |
 
-- **Encapsulation is checked on both sides** (`server/required/hsp.py`, `ui/required/hsp.js`): version, known command, `name: value` headers, no newline inside header values, and `content-length` must equal the body's byte size.
-- WebSocket already marks message boundaries; `content-length` is an integrity check, and it is what would let HSP run over a raw TCP byte stream.
-- **Two delivery classes:** `SEND` is *reliable* (stored, ACKed, retransmitted). `TYPING` is *best-effort* (no storage, no ACK, a lost one is harmless). It's the TCP-vs-UDP trade-off, made at the application layer.
+**Rules.** `HELLO` comes first. ACK only after storing. A malformed frame gets `ERROR 400` and the session continues. Header values may not contain newlines. `content-length` must equal the body's UTF-8 byte count, checked on both sides (`server/required/hsp.py`, `ui/required/hsp.js`). WebSocket already marks message boundaries, so `content-length` is an integrity check, and it is what would let HSP run over a raw TCP byte stream.
 
-**Protocol 2: HTTP REST + Server-Sent Events (standard protocols, JSON bodies).**
+### Protocol B: HTTP REST + Server-Sent Events (standard)
 
-| Request | Purpose |
+Plain HTTP can only answer, never start talking, so B uses two mechanisms: one **request per message** to send, and one **never-ending response** (SSE, `text/event-stream`) to receive. The `200 OK` of the `POST` is the ACK. Sends go out one at a time (stop-and-wait) so the server's ids keep the typing order.
+
+### How A and B differ
+
+| | A: HSP/1.0 over WebSocket | B: HTTP + SSE |
+|---|---|---|
+| Connection | one, open both ways (full duplex) | a request per send, plus a separate SSE stream |
+| Cost per message | a few short text headers | full HTTP headers, cookie and JSON |
+| Sending | pipelined, many messages in flight | stop-and-wait, one in flight |
+| Measured delivery | 1.3 ms mean | 4.4 ms mean (about 3× slower) |
+| Strength | fast; we define the syntax and rules | standard, easy to debug, passes proxies that block WebSockets |
+
+Other application protocols are used for supporting jobs: HTTP for sign-in and static files (with conditional GET, so unchanged files answer `304 Not Modified`), and SSE for the dashboard.
+
+## Tech stack
+
+| Layer | Technology | Why |
+|---|---|---|
+| Server | Python 3.12, FastAPI + uvicorn (asyncio) | One event loop handles many sockets at once; WebSocket and streaming responses are built in |
+| Protocol A transport | WebSocket (`uvicorn[standard]`, `websockets`) | One full-duplex TCP connection per phone, so the server can push instantly |
+| Protocol B transport | HTTP POST + Server-Sent Events | Standard HTTP only; the browser's `EventSource` reconnects and resumes by itself |
+| Storage | SQLite (`sqlite3`, WAL mode) | One file, real transactions, and a `UNIQUE` rule for duplicate protection |
+| Security | TLS with a local CA (`cryptography`), PBKDF2 password hashes, Web Crypto AES-256-GCM | HTTPS for every hop on the Wi-Fi; encryption keys never leave the phones |
+| Client | HTML, CSS and JavaScript modules, no framework, no build step | Served by the laptop itself, works with no internet |
+| Joining | `qrcode` | Prints the join link as a QR code in the terminal |
+| Tests and benchmarks | `pytest`, FastAPI `TestClient`, `httpx`, `websockets` | Protocol, reliability and performance checks against a real server |
+| Remote access (optional) | Cloudflare quick tunnel (`cloudflared`) | Lets people outside the Wi-Fi join without opening router ports |
+
+## Getting started
+
+**Prerequisites:** a laptop with **Python 3.11 or newer**, and the laptop and all phones on the **same Wi-Fi** (or a phone hotspot). No internet is needed after the first install.
+
+**1. Start the server.** The first run creates `.venv/` and installs `requirements.txt`.
+
+```powershell
+.\start.bat
+```
+
+```bash
+./start.sh            # macOS / Linux
+```
+
+**2. Join from each phone.** The terminal prints the link, for example `https://192.168.1.23:8443`, plus a QR code. Scan it, tap the Handshake icon, and create an account.
+
+**3. iPhones only, once per phone:** trust the server's certificate, otherwise iOS refuses the WebSocket. Open `https://<laptop-ip>:8443/ca.cer` in Safari, allow the profile, install it in *Settings*, then turn on *Handshake Local CA* under *General → About → Certificate Trust Settings*. Full walkthrough: [docs/RUNNING.md](docs/RUNNING.md).
+
+> [!TIP]
+> Phones can't reach the laptop? Allow Python in Windows Firewall on **both** Private and Public networks, turn off phone VPNs, and avoid networks with *client isolation* (many university and café Wi-Fis); a phone hotspot works.
+
+<details>
+<summary>Manual install (no start script)</summary>
+
+```bash
+python -m venv .venv
+.venv/Scripts/python -m pip install -r requirements.txt     # on macOS / Linux: .venv/bin/python
+.venv/Scripts/python -m server.main
+```
+</details>
+
+## Configuration
+
+**Command-line options** (`python -m server.main …`, also accepted by `start.bat` and `start.sh`):
+
+| Option | Default | Description |
+|---|---|---|
+| `--port N` | `8443` | Port to listen on |
+| `--http` | off | Plain HTTP for debugging only; secret chats stop working on phones (browsers need HTTPS for encryption) |
+| `--share` | off | Also open a public Cloudflare link (what `share.bat` does); `cloudflared` is downloaded into `local/tools/` the first time |
+
+**Environment variable:**
+
+| Variable | Required | Default | Description |
+|---|---|---|---|
+| `HANDSHAKE_DATA_DIR` | no | `local/data` | Folder for the SQLite database; tests and benchmarks point it elsewhere so the real database is never touched |
+
+**Constants** in `server/config.py`:
+
+| Name | Value | Meaning |
+|---|---|---|
+| `DEFAULT_PORT` | 8443 | HTTPS port the phones connect to |
+| `SILENT_TIMEOUT_SECONDS` | 9 | A connection that sends nothing this long is closed (phones send a heartbeat every 5 s) |
+| `SSE_KEEPALIVE_SECONDS` | 15 | Idle SSE streams get a comment line so routers keep the connection open |
+| `MAX_BODY_CHARS` | 24000 | Longest accepted body (4000 typed characters, encrypted and base64) |
+| `PASSWORD_ITERATIONS` | 200000 | PBKDF2 rounds for password hashing |
+| `SESSION_COOKIE` | `hs_session` | Name of the login cookie |
+
+Everything the laptop creates at run time lives in `local/` (database, certificates, downloaded tools) and is never uploaded to GitHub.
+
+## API reference
+
+<details open>
+<summary><b>HTTP endpoints</b> (protocol B, sign-in and metrics)</summary>
+
+| Method and path | Purpose |
 |---|---|
-| `POST /api/messages` `{client_msg_id, to, body, encrypted}` | Send. The **200 response is the ACK** (`{id, duplicate}`) |
-| `GET /api/stream?after=N` (`text/event-stream`) | Receive. One endless response with `id: <msg id>` / `event: message\|presence\|synced` / `data: {json}` |
-| `DELETE /api/messages/{id}` | "Delete for everyone", using the HTTP method made for it. Both phones get SSE `event: deleted` |
-| `POST /api/receipts` · `POST /api/typing` | Same meaning as HSP `RECEIPT` / `TYPING`; they arrive as SSE `event: receipt` / `event: typing` |
-| `GET /api/messages?after=N` · `POST /api/ping` · `PATCH /api/me` | History download · RTT probe · edit profile |
+| `POST /api/register` · `POST /api/login` · `POST /api/logout` | Accounts; sets or clears the session cookie |
+| `GET /api/me` · `PATCH /api/me` · `GET /api/users` | Who am I, edit profile, list people |
+| `POST /api/messages` | **Send** a message; the response is the ACK |
+| `GET /api/stream?after=N` | **Receive**: one endless SSE response (`message`, `receipt`, `typing`, `deleted`, `presence`, `synced`) |
+| `GET /api/messages?after=N` | Download history after id N |
+| `DELETE /api/messages/{id}` | Delete my own message for everyone |
+| `POST /api/receipts` · `POST /api/typing` · `POST /api/ping` | Read ticks, typing signal, heartbeat |
+| `GET /api/metrics` · `GET /api/metrics/stream` · `GET /api/metrics/packets` | Metrics snapshot, live metrics (SSE), live packet feed (no message bodies) |
+| `GET /ca.cer` · `GET /api/join` | The local CA certificate for phones; the join link and its QR code |
+| `GET /` · `GET /app` · `GET /dashboard` | Landing page, chat app, metrics dashboard |
+| `GET /ws` (WebSocket upgrade) | Protocol A |
 
-- On a broken stream, the browser's EventSource reconnects by itself and sends `Last-Event-ID`, so resuming is built into the protocol.
+</details>
 
-**Comparison:** HSP uses one persistent full-duplex connection and small text headers per message. HTTP needs a request/response round trip per send with full HTTP headers, and delivery comes back on a separate SSE response. In exchange it is standard and each request is self-contained (a cookie carries the session id). HTTP sends go out one at a time, and a failed one is retried first, so server ids keep the typing order. Measured results are in §6.
+**Example: sending over protocol B.**
 
-**Live metrics (`/dashboard`, `server/required/metrics.py`):** active connections per protocol, each socket's 4-tuple, messages/s and bytes/s (60 s charts), average RTT, server processing time, messages stored, duplicates rejected, protocol errors, and an event log. A live 3D picture shows each socket and every message/ACK as a moving packet (`/api/metrics/packets`: sender, recipient, protocol, id, size; never the body; names hidden from tunnel viewers).
+```http
+POST /api/messages
+Content-Type: application/json
+Cookie: hs_session=…
 
-**User interface:** a chat list with presence and unread counts, a separate chat log per contact, ✓ / ✓✓ / read ticks, typing indicator, and an outbox banner for queued messages.
+{"client_msg_id": "3f2a9c1e-7b4d-4e0a-9c61-2f8d1b0e5a77", "to": "bob", "body": "Hello, Bob!", "encrypted": false}
+```
 
-**Other application-layer protocols used:** HTTP for login and the static files (cookies keep the session; conditional GET returns `304 Not Modified`), and SSE for the dashboard's live metrics.
+```json
+{"ack": true, "client_msg_id": "3f2a9c1e-7b4d-4e0a-9c61-2f8d1b0e5a77", "id": 42, "server_ts": 1796650000000.0, "duplicate": false}
+```
 
-## 5. Additional features
+Bob's open stream then receives:
 
-**A. Registration + persistent storage (SQLite)**
-- Tables: `users`, `sessions`, `messages` (`server/extras/database.py`). Message history follows the user to any device: a fresh phone logs in, says `last-id: 0` and receives the full history.
-- Passwords are stored as **PBKDF2-SHA256 (200k rounds, random salt)**, never in plain text, and compared with `hmac.compare_digest`. Hashing runs in a worker thread so the event loop never stalls.
-- Sessions work like the **cookies from Lecture 2**: a random 256-bit token in an `HttpOnly; Secure; SameSite=Strict` cookie maps to a database row. The browser attaches it to REST calls, the SSE stream and the WebSocket upgrade.
-- **Known limits:** one SQLite file on one laptop (no replica: if the disk is lost, history is lost); no password reset or account deletion from the app; a session lasts 30 days unless the user signs out.
+```text
+id: 42
+event: message
+data: {"id": 42, "client_msg_id": "3f2a9c1e-…", "from": "alice", "to": "bob", "body": "Hello, Bob!", "encrypted": false, …}
+```
 
-**B. Symmetric end-to-end encryption (AES-256-GCM, `ui/extras/crypto.js`)**
-- Both people type the same shared secret. **PBKDF2 (150k rounds)** turns it into a 256-bit AES key inside each phone. The key is not extractable and is never sent anywhere.
-- Each message gets a fresh 12-byte IV, and the body on the wire is `base64(IV ‖ ciphertext ‖ 16-byte tag)`. The **server and database only ever see ciphertext**.
-- The GCM tag provides **integrity**: a wrong key or a tampered message fails to decrypt (much stronger than the Internet checksum).
-- A **verification code** (SHA-256 of salt + secret) lets two people confirm out loud that they use the same key.
-- **Proof:** the server terminal logs every stored message. A secret one appears only as base64 ciphertext (`messaging.py`).
-- **Known limits:** the secret must be agreed in person (no key exchange protocol); no forward secrecy (one key per chat); the secret is kept in the phone's localStorage; the server still sees metadata (who talks to whom, when, message size).
+## Project structure
 
-## 6. Performance evaluation
+The rule for every folder: `required/` is what the course specification asks for, `extras/` is our additional features. The same split exists on the server and in the phone app.
 
-Method: `python -m benchmarks.bench latency|scale|crypto` (raw results in `benchmarks/results/`). Sender and receiver run in **one process**, so one clock (no skew) measures **one-way delivery time** (sender → server → receiver). Setup for every row: TLS on, 100-character messages, server and clients on one laptop (7 Dec 2026), so Wi-Fi distance is not part of these numbers.
+```text
+handshake/
+├── server/
+│   ├── main.py              # start-up: routes, TLS, QR code, static files
+│   ├── config.py            # every setting in one place
+│   ├── required/
+│   │   ├── network.py       # LAN address, QR code, local CA (network/link layer)
+│   │   ├── hub.py           # open connections, one queue per socket
+│   │   ├── hsp.py           # HSP/1.0 encode / decode (protocol A syntax)
+│   │   ├── protocol_ws.py   # protocol A endpoint (/ws)
+│   │   ├── protocol_http.py # protocol B endpoints (POST + SSE)
+│   │   ├── messaging.py     # the core: check, store, ACK, deliver
+│   │   └── metrics.py       # live statistics for /dashboard
+│   └── extras/
+│       ├── auth.py          # registration, sign-in, sessions
+│       ├── database.py      # SQLite storage
+│       └── tunnel.py        # optional Cloudflare link (--share)
+├── ui/                      # the web app the laptop serves
+│   ├── index.html           # landing page (/)
+│   ├── app.html             # the chat (/app)
+│   ├── dashboard.html       # metrics (/dashboard)
+│   ├── required/            # app.js, api.js, store.js, hsp.js, transport-ws.js, transport-http.js …
+│   ├── extras/              # crypto.js (E2EE), inspector.js (packet view), swipe.js, landing.js …
+│   ├── css/ · img/
+│   └── vendor/              # fonts and three.js, stored locally (works offline)
+├── tests/                   # pytest: protocol, reliability, packet feed, pages, caching, tunnel
+├── benchmarks/              # bench.py + results/ (the numbers in the design document)
+├── docs/                    # RUNNING.md, design-document.html, architecture SVGs + generator
+├── Handshake-Design-Document.pdf
+├── start.bat · start.sh · share.bat
+└── requirements.txt
+```
+
+## Deployment
+
+Handshake is meant to run where the people are: **one laptop on the same Wi-Fi as the phones**. The router's DHCP gives every device a private address in one subnet, phones reach the laptop directly through the access point, and the server listens on `0.0.0.0:8443` (every network card). If the laptop moves to another network, the server notices the new address at start-up and issues a new certificate from the same local CA, so phones stay trusted.
+
+For people outside the Wi-Fi, `share.bat` adds a Cloudflare quick tunnel. A laptop behind NAT can't accept connections from the internet, but it can open an *outgoing* connection to Cloudflare, which forwards the public `https://…trycloudflare.com` link back down it. The free tunnel buffers SSE, so remote phones use protocol A.
+
+## Testing and performance
+
+```powershell
+.venv\Scripts\python -m pytest                       # 37 tests: HSP syntax, delivery, duplicates, resync, timeouts, deletion …
+.venv\Scripts\python -m benchmarks.bench latency     # metrics 1 and 2
+.venv\Scripts\python -m benchmarks.bench scale       # metric 3 (add --protocol http for B)
+.venv\Scripts\python -m benchmarks.bench crypto      # encryption vs plaintext
+```
+
+The benchmark runs the sender and the receiver in **one process**, so a single clock measures sender → server → receiver with no clock skew. Setup: TLS on, 100-character messages, server and clients on one laptop (raw results in `benchmarks/results/`).
 
 | Metric | Setup | Result |
 |---|---|---|
-| 1. Latency, HSP/WebSocket | 2 clients, 200 messages, one at a time | mean **1.3 ms** · p95 1.6 ms |
-| 2. Protocol comparison, HTTP POST + SSE | same as 1 | mean **4.4 ms** · p95 5.1 ms (**≈3.3× HSP**) |
-| 3. Scalability, HSP | 2 / 10 / 25 / 50 clients in a ring, each sends 20 at once | mean 32 / 152 / 377 / 758 ms; **≈1,160 msg/s** at every size |
-| 3. Scalability, HTTP + SSE | same as above | mean 7 / 33 / 83 / 164 ms; **≈230 msg/s** at every size |
-| E2EE: plaintext vs AES-256-GCM | 200 messages, HSP | 1.30 vs 1.66 ms (+0.36 ms) · frame 207 → 282 B (+36 %) · key derivation once per chat 33 ms |
+| 1. Latency (A) | 2 clients, 200 messages, one at a time | mean **1.3 ms**, p95 1.6 ms |
+| 2. Protocol comparison (B) | same as 1 | mean **4.4 ms**, p95 5.1 ms (≈3.3× A) |
+| 3. Scalability | 2 / 10 / 25 / 50 clients, 20 messages each, all at once | A: 32 / 152 / 377 / 758 ms, ≈1,160 msg/s · B: 7 / 33 / 83 / 164 ms, ≈230 msg/s |
+| Encryption | 200 messages, protocol A | 1.66 vs 1.30 ms; 282 vs 207 bytes (+36 %) |
 
-- **Why HTTP is slower:** every send is a separate request/response with full HTTP headers and the cookie, and the receiver's copy comes back on a different (SSE) response. HSP keeps one full-duplex connection with small text headers.
-- **Why latency grows with clients but throughput stays flat:** each message is committed to SQLite **before** the ACK (the durability behind "no loss"), so bursts queue behind disk writes. HSP is pipelined (a client sends all 20 without waiting), so its queue is longer but throughput is about 5× higher. HTTP is stop-and-wait (one message in flight per client), so each message waits less but fewer get through per second.
-- **Encryption costs almost nothing in time;** the size grows because of the 12-byte IV, the 16-byte tag and base64.
-- **On the demo Wi-Fi:** run the same commands from a second laptop with `--server https://<server-ip>:8443`, near and far from the router; *Settings → Advanced → Check connection speed* gives 20 pings (average, best, worst, jitter) from a phone.
+B is slower because every send is a full request/response with headers and a cookie, and delivery returns on another connection. With more clients the delay grows while throughput stays flat: each message is written to disk before its ACK (the price of "no loss"), so bursts wait in line. A pipelines its sends (more messages per second, a longer line); B waits for each ACK (a shorter wait, about 5× fewer messages per second). Wi-Fi numbers: run the same commands from a second laptop with `--server https://<server-ip>:8443`, near and far from the router.
 
-## 7. Repository structure
+## Known limits and roadmap
 
-```
-server/   main.py (start-up) · config.py (settings)
-  required/  network.py (network/link) · hub.py (many clients, closed sockets) · hsp.py + protocol_ws.py
-             (protocol 1) · protocol_http.py (protocol 2) · messaging.py (no loss/dup) · metrics.py
-  extras/    auth.py (registration) · database.py (persistent storage) · tunnel.py (remote access)
-ui/       index.html (landing) · app.html (chat) · dashboard.html · manifest.webmanifest · css/ · img/ · vendor/ (fonts, three.js)
-  required/  app.js · api.js · store.js · utils.js · hsp.js · transport-ws.js · transport-http.js · dashboard.js
-  extras/    crypto.js (end-to-end encryption) · inspector.js (packet view) · observatory*.js (live picture) · landing.js · wallpapers.js · motion.js (effects) · password.js (sign-up hint) · sound.js
-local/    data · certs · tools (created at run time, this laptop only, not on GitHub)
-tests/    test_hsp.py · test_server.py · test_packet_feed.py · test_tunnel.py        benchmarks/bench.py        docs/RUNNING.md
-```
+- **One server, one database file.** No replica: if the laptop's disk is lost, so is the history.
+- **Secret chats need a shared password, agreed in person.** There is no key-exchange protocol and no forward secrecy; the server still sees who talks to whom, when, and the message size.
+- **Accounts:** no password reset or account deletion; sessions last 30 days.
+- **One-to-one chats only.** Group chats would need one copy (or one key) per member.
+- **iPhones must trust the local CA once.** A device that hasn't sees a certificate warning and, on iOS, falls back to protocol B.
+
+Next steps: group chats, a real key exchange (for example ECDH) for secret chats, and batching database commits for higher throughput.
+
+## Contributing
+
+This is a four-person course project. Each member commits from their own account. Before pushing, run `python -m pytest` and try the change on a real phone. Keep the `required/` / `extras/` split, and keep comments explaining **why**, not only what. If the architecture changes, update `docs/diagrams/generate.py` and run it to redraw the picture at the top.
+
+## License
+
+No license has been chosen yet (TODO). Until then, all rights are reserved by the authors.
