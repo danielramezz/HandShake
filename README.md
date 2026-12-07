@@ -1,6 +1,6 @@
 # Handshake: Real-Time Client-Server Messaging
 
-**CSEN 503 · Winter 2026 · Team:** _name (ID)_, _name (ID)_, _name (ID)_, _name (ID)_
+**CSEN 503 · Winter 2026 · Daniel Ramez 64-2852**
 
 - One laptop runs the server; every team member's phone is a client (mobile web app) on the same Wi-Fi.
 - **Two application-layer protocols:** HSP/1.0, our own protocol over WebSocket, and HTTP REST + Server-Sent Events.
