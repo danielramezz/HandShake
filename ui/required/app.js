@@ -1369,7 +1369,7 @@ $("#msg-menu").addEventListener("click", async (e) => {
 
 // ---------------------------------------------- swipe a message: info / delete / more
 
-const messageSwipe = swipeable($("#messages"), {
+swipeable($("#messages"), {
   find(target) {
     const row = target.closest(".msg[data-key]");
     if (!row || row.classList.contains("inspecting") || !target.closest(".bubble")) return null;

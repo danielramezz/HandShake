@@ -32,7 +32,7 @@ h1, h2, h3, h4, p { margin: 0; }
 .icon.inline { vertical-align: -2px; }
 .spacer { flex: 1; }
 /* film grain on pictures: makes flat gradients look photographed */
-.grain::after, .convo::before, .auth::before, .pf-art::before {
+.convo::before, .auth::before, .pf-art::before {
   content: ""; position: absolute; inset: 0; pointer-events: none; background: var(--grain); mix-blend-mode: overlay; opacity: .4;
 }
 

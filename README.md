@@ -5,7 +5,7 @@
 - One laptop runs the server; every team member's phone is a client (mobile web app) on the same Wi-Fi.
 - **Two application-layer protocols:** HSP/1.0, our own protocol over WebSocket, and HTTP REST + Server-Sent Events.
 - **Two additional features:** user registration with SQLite persistence, and symmetric AES-256-GCM end-to-end encryption.
-- **Design document (PDF, 3 pages):** [Handshake-Design-Document.pdf](Handshake-Design-Document.pdf).
+- **Design document (PDF, 3 pages):** [Handshake-Design-Document.pdf](Handshake-Design-Document.pdf) (source: `docs/design-document.html`).
 - Run: `.\start.bat` (Windows) or `./start.sh`, then scan the QR code shown in the terminal. `/` is a landing page with live numbers; its Handshake icon (or `/app`) opens the chat. Details: [docs/RUNNING.md](docs/RUNNING.md).
 
 ## 1. Architecture
