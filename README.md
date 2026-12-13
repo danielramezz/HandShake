@@ -18,8 +18,6 @@ Handshake is a messaging app built for a networks course. It runs on **your own 
 
 > [!NOTE]
 > **Design document (PDF, 3 pages):** [Handshake-Design-Document.pdf](Handshake-Design-Document.pdf) (source: `docs/design-document.html`). Step-by-step demo and phone setup: [docs/RUNNING.md](docs/RUNNING.md).
->
-> **Demo video:** TODO, add a short screen recording of two phones chatting.
 
 ## Contents
 
@@ -29,6 +27,7 @@ Handshake is a messaging app built for a networks course. It runs on **your own 
 - [The two protocols](#the-two-protocols)
 - [Tech stack](#tech-stack)
 - [Getting started](#getting-started)
+- [How to evaluate (grading walkthrough)](#how-to-evaluate-grading-walkthrough)
 - [Configuration](#configuration)
 - [API reference](#api-reference)
 - [Project structure](#project-structure)
@@ -262,6 +261,30 @@ python -m venv .venv
 .venv/Scripts/python -m server.main
 ```
 </details>
+
+## How to evaluate (grading walkthrough)
+
+Each check below matches one grading item. You need the laptop running the server, `/dashboard` open on the laptop, the server terminal visible, and three phones (A, B, C) signed in to different accounts. Each phone shows a green dot next to **Chats** when it is connected.
+
+> [!IMPORTANT]
+> Set each phone's auto-lock to 10 minutes during the demo, because a locked phone drops its connection. On phones the return key adds a new line, so tap the send button to send.
+
+| # | Grading item | What to do | What you should see |
+|---|---|---|---|
+| 1 | All clients connect | Open `/dashboard` on the laptop. | **Online users** and **Open sockets** show 3. Each socket is listed with its own client IP:port and protocol. |
+| 2 | Several clients at once | A sends to B, B sends to A, and C sends to A, all at the same time. | Every message arrives on the right phone within a moment. A's chats with B and with C stay separate. |
+| 3 | Real-time delivery | A sends to B. | B gets it at once. A's ticks go ✓ (stored on the server), then dim ✓✓ (delivered), then bright ✓✓ (read) when B opens the chat. While B types, A sees *typing…*. |
+| 4 | Correct encapsulation | Tap a bubble, then **Info → Technical details**. Send emoji, Arabic, quotes and line breaks. | The message ID, ACK time, protocol and bytes on the wire are shown. The text arrives exactly as typed. Each frame is a start line, headers, a blank line and a body of `content-length` UTF-8 bytes ([frame format](#the-two-protocols)). |
+| 5 | No message loss | Turn Wi-Fi off on B. A sends 3 messages. Turn B's Wi-Fi back on. | All 3 appear on B without a refresh, with a "Caught up on 3 messages" note. |
+| 6 | No duplicates | With Wi-Fi off, B writes a message (clock icon, "1 queued"), then turns Wi-Fi on. | A receives it **exactly once**. If a retransmission reached the server, **Duplicates rejected** on the dashboard goes up and nothing is shown twice. |
+| 7 | Graceful disconnect | Close the browser on C. | Within about 9 seconds the dashboard drops C's socket and logs "disconnected". A and B keep chatting, and C shows *last seen just now*. |
+| 8 | Server metrics | Watch `/dashboard` while sending. | Live **Active connections**, **Messages stored**, **Messages / second**, **Bytes / second**, **Average round trip**, a packet animation for each message and ACK, and an event log. |
+| 9 | Two protocols | On B open **Settings → Advanced → Connection mode → Compatibility**. | A (HSP over WebSocket) and B (HTTP POST + SSE) still chat both ways. The dashboard shows each socket's protocol. |
+| 10 | Feature: registration with persistent storage | Sign up, sign out, and sign in on a second device. Try a wrong password. Then stop the server (`Ctrl+C`) and start it again. | The full history appears on the second device. A wrong password is refused. After the restart all accounts and messages are still there, and phones reconnect by themselves. Passwords are stored only as PBKDF2 hashes. |
+| 11 | Feature: end-to-end encryption | In the A↔B chat tap the **lock** in the header. Both type the same chat password and compare the verification codes. Send a message. | The message reads normally on both phones. The server terminal prints `(ENCRYPTED aes-gcm)` and only base64 ciphertext for it. A wrong chat password cannot read it. |
+| 12 | Tests and numbers | `.venv\Scripts\python -m pytest` | 37 passed. Benchmarks: see [Testing and performance](#testing-and-performance). |
+
+The design document is [Handshake-Design-Document.pdf](Handshake-Design-Document.pdf) (3 pages). [docs/RUNNING.md](docs/RUNNING.md) has the setup steps and a troubleshooting table.
 
 ## Configuration
 
